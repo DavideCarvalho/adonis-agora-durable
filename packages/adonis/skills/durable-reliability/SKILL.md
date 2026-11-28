@@ -204,8 +204,10 @@ Source: `docs/reliability/retention.mdx`.
 
 ### Pattern 4 — the stuck-run playbook
 
-A lost remote dispatch does **not** self-heal by default: the run cycles
-`suspended → reconcile → suspended` forever with no error. The stranded
+A lost remote dispatch self-heals by default only with evidence nobody runs
+it (the lost-step recovery in the nets below): otherwise the run cycles
+`suspended → reconcile → suspended` with no error, leaving the step to
+`durable:runs --stale` / `onStalled`. The stranded
 signature: status `suspended`, stale `updatedAt`, newest checkpoint
 `kind: 'remote' / status: 'pending'`, old `enqueuedAt`. Find it, then heal it:
 
