@@ -78,7 +78,7 @@ What you give up without a control plane is everything that is **broadcast betwe
 And someone must still **drive the loop**: run one or more `durable:work` processes, or set `worker.embedded` on the replicas. Several ticking processes are safe — every phase leases before it executes, and schedule windows are idempotent by run id — but each one polls the store.
 
 <Callout type="warn" title="ctx.step on eventEmitter in a fleet">
-A `ctx.step` dispatched over `eventEmitter` is served by the dispatching pod only. If that pod dies mid-step, nothing else holds the job: the run is recovered elsewhere, but the step's `pending` checkpoint has no worker. That is the [lost-dispatch failure mode](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-run-suspends-and-nothing-auto-redrives-it) — set `remoteRedispatchMs`, or keep in-process work in `ctx.localStep`, which simply re-runs on replay.
+A `ctx.step` dispatched over `eventEmitter` is served by the dispatching pod only. If that pod dies mid-step, nothing else holds the job: the run is recovered elsewhere, but the step's `pending` checkpoint has no worker. That is the [lost-dispatch failure mode](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery), and an in-process transport cannot show the lost-step recovery that its job is gone — set `remoteRedispatchMs`, or keep in-process work in `ctx.localStep`, which simply re-runs on replay.
 </Callout>
 
 ### (c) Remote steps across processes — a broker + `controlPlanes.redis`
@@ -309,9 +309,10 @@ See [wide fans](/docs/durable/transports#wide-fans-results-and-timers) for the t
 
 ### Remote work that goes quiet
 
-Two opt-in self-heals cover work a remote process dropped without a word:
+Three self-heals cover work a remote process dropped without a word (the first is on by default):
 
-- **`remoteRedispatchMs`** — a remote **step** with no `timeoutMs` still `pending` past this window is dispatched again (up to `remoteRedispatchMax`, default 10). The step must be idempotent. See [Failure modes](/docs/durable/reliability/failure-modes).
+- **`lostStepRecoveryMs`** (default 10 min, on) — a remote **step** with no `timeoutMs` that has sent no heartbeat for this window is dispatched again, but only with evidence nobody runs it: every live worker of its group sends liveness beats (workers of this version do, automatically, while a step runs) and the broker no longer holds the job (`bullmq`, `db`). Bounded by `remoteRedispatchMax` (default 10). Steps must be idempotent on their `stepId`. `durable:work` prints the setting at boot, `node ace agora:doctor` shows it (`durable.lost-step-recovery`). See [Failure modes](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery).
+- **`remoteRedispatchMs`** — replaces the recovery above with silence alone: a remote step still `pending` past this window with no heartbeat is dispatched again (up to `remoteRedispatchMax`). For a fleet the recovery cannot get evidence from (the `queue` transport, Python workers). The step must be idempotent.
 - **`remoteAdvanceSilenceMs`** — a remote **workflow turn** (a Python or NestJS workflow advanced by a worker) with no decision and no run-scoped heartbeat for this long is re-driven: a fresh turn is dispatched with the same history, and a late decision of the old one is dropped. Workers beat every few seconds while a turn runs, so a long replay is not re-driven. See [Remote workflow turns](/docs/durable/reliability/multi-instance#remote-workflow-turns).
 
 On `bullmq`, two worker-side guards complete the picture. `stepTimeoutMs` puts a wall-clock ceiling on each step handler: a step still running at the ceiling publishes a retryable failure, so the engine's retry dispatches it again. And a watchdog `PING`s every pub/sub connection each `pingIntervalMs` (default 30s) and reconnects one that stopped answering, so a half-open connection can't silently stop heartbeats and events. See [Wedged steps](/docs/durable/transports/bullmq#wedged-steps-steptimeoutms) and [Subscriber health](/docs/durable/transports/bullmq#subscriber-health-pingintervalms).

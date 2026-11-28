@@ -20,6 +20,8 @@ export function lostStepEvent(
   at: number,
   attempts: number,
   outcome: 'redispatched' | 'lost',
+  /** Why the lost-step recovery judged it lost (absent for a lapsed `remoteRedispatchMs` lease). */
+  evidence?: string,
 ): StepEvent {
   return {
     at,
@@ -28,7 +30,9 @@ export function lostStepEvent(
     message:
       outcome === 'lost'
         ? `dispatch lost and the re-drive bound is spent after ${attempts} dispatch(es) — failing the step`
-        : `re-dispatched after a lost dispatch (attempt ${attempts}): the step's lease lapsed with no result and no heartbeat`,
+        : evidence !== undefined
+          ? `re-dispatched after a lost dispatch (attempt ${attempts}): ${evidence}`
+          : `re-dispatched after a lost dispatch (attempt ${attempts}): the step's lease lapsed with no result and no heartbeat`,
   };
 }
 

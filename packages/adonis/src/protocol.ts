@@ -40,6 +40,10 @@ export const TURN_HEARTBEAT_INTERVAL_MS = 5_000;
  *  heartbeat. */
 export const PICKUP_BEAT_GRACE_MS = 1_000;
 
+/** The shortest interval a worker sends automatic step liveness beats at, whatever a task asks for
+ *  (see {@link RemoteTask.livenessBeatMs}): a bogus value cannot turn the beat into a flood. */
+export const MIN_STEP_LIVENESS_BEAT_MS = 1_000;
+
 /**
  * Run a workflow turn while emitting RUN-scoped heartbeats (`{ runId, seq: 0, group }`, no `stepId`):
  * one right away, then every `intervalMs` until the turn settles. They keep an engine that set
@@ -143,6 +147,33 @@ export async function runStepHandler(
           beat(progress);
         }
       : beat;
+  // Automatic step LIVENESS beats, when the task asks for them: the worker's own timer says "still
+  // running" every `livenessBeatMs`, so a long step whose code never calls `log.heartbeat()` is not
+  // mistaken for a lost one (the engine's lost-step recovery). Marked `liveness` and payload-free:
+  // they move `lastHeartbeatAt` and the lease, never the handler's progress, and never a `timeoutMs`
+  // window (the engine does not ask for them on such a step anyway).
+  const livenessMs = task.livenessBeatMs;
+  const liveness =
+    emitBeat && typeof livenessMs === 'number' && Number.isFinite(livenessMs) && livenessMs > 0
+      ? setInterval(
+          () => {
+            void Promise.resolve()
+              .then(() =>
+                emitBeat({
+                  runId: task.runId,
+                  seq: task.seq,
+                  stepId: task.stepId,
+                  group: task.group,
+                  at: Date.now(),
+                  liveness: true,
+                }),
+              )
+              .catch(() => undefined);
+          },
+          Math.max(livenessMs, MIN_STEP_LIVENESS_BEAT_MS),
+        )
+      : undefined;
+  (liveness as { unref?: () => void } | undefined)?.unref?.();
   // On a tenant pod, the step's own work (queries, HTTP calls) is recorded in its run's trace, the one
   // the control plane records the run's lifecycle in (see `withRunTrace`). A no-op elsewhere.
   const settled = withRunTrace(task, () =>
@@ -181,5 +212,6 @@ export async function runStepHandler(
     return await settled;
   } finally {
     clearTimeout(pickup);
+    clearInterval(liveness);
   }
 }

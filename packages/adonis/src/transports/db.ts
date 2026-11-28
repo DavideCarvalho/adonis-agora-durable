@@ -8,6 +8,8 @@ import type { WorkerDescriptor } from '../handshake/descriptor.js';
 import {
   type ControlMessage,
   type ControlPlane,
+  type DispatchPresence,
+  type DispatchProbe,
   type GroupHealth,
   type Heartbeat,
   type RemoteTask,
@@ -73,6 +75,12 @@ import {
   workerKeyWriter,
 } from './worker-keys.js';
 import { lucidWorkerKeys } from './worker-keys-db.js';
+
+/** The instance id of a claim token (`<instanceId>:<round stamp>`, see the claim round). */
+function claimOwner(token: string): string {
+  const at = token.lastIndexOf(':');
+  return at > 0 ? token.slice(0, at) : token;
+}
 
 /**
  * The wire payloads carried in the DB transport's table rows. Everything crossing the DB is plain
@@ -2197,7 +2205,7 @@ export class DbTransport implements Transport, ControlPlane {
       this.#beatsInFlight.add(t);
       const now = this.#now();
       const key = workerHeartbeatKey(this.#keyPrefix(), t, this.#instanceId);
-      const value = heartbeatKeyValue(now, this.#controller.snapshot());
+      const value = heartbeatKeyValue(now, { ...this.#controller.snapshot(), stepLiveness: true });
       const write = Promise.resolve()
         .then(() => this.#workerKeys().put(key, value, now + ttlMs))
         .catch((err) => this.#onError(err))
@@ -2226,6 +2234,37 @@ export class DbTransport implements Transport, ControlPlane {
    *   worker-key table, each with the worker's {@link WorkerStatus} when it carries one (this
    *   transport's own beats do; a `WorkerRuntime`'s compact beat reads as liveness only).
    */
+  /**
+   * Whether the tasks table still holds one step dispatch, for the engine's lost-step recovery (see
+   * {@link Transport.inspectDispatch}). A row is `held` whether it waits or is claimed: a lapsed claim
+   * is taken over by the next worker once its lease runs out. No row is `gone`: a worker deletes it
+   * only once it has written the result, so a missing row with the step still pending is a lost one.
+   */
+  async inspectDispatch(probe: DispatchProbe): Promise<DispatchPresence> {
+    try {
+      await this.#ensureSchema();
+      const row = (await this.#client()
+        .knexQuery()
+        .from(this.#t.tasks)
+        .where('namespace', this.#namespaceValue())
+        .where('step_id', probe.stepId)
+        .select('claimed_by', 'attempt')
+        .first()) as { claimed_by?: string | null; attempt?: number | string } | undefined;
+      if (!row) return { state: 'gone', detail: `no task row for ${probe.stepId}` };
+      return {
+        state: 'held',
+        detail: row.claimed_by
+          ? `task row ${probe.stepId} is claimed by ${claimOwner(String(row.claimed_by))}`
+          : `task row ${probe.stepId} is waiting to be claimed`,
+      };
+    } catch (err) {
+      return {
+        state: 'unknown',
+        detail: `task row lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
   async groupHealth(group: string): Promise<GroupHealth> {
     await this.#ensureSchema();
     const [counted, entries] = await Promise.all([

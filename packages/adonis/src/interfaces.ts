@@ -1018,7 +1018,9 @@ export interface StateStore {
    * {@link StepCheckpoint.lastHeartbeatAt}. Optional: the engine calls it best-effort and throttled
    * (a store without it simply has no persisted step liveness; nothing else degrades). A no-matching-
    * checkpoint update is a silent no-op (the beat may race the checkpoint's own insert or outlive a
-   * completed step).
+   * completed step). An absent `progress` (a liveness or pickup beat) keeps the stored
+   * {@link StepCheckpoint.heartbeatProgress}: only `lastHeartbeatAt` moves, so an automatic
+   * liveness beat never erases the handler's last progress.
    */
   recordStepHeartbeat?(runId: string, seq: number, at: Date, progress?: unknown): Promise<void>;
 
@@ -1596,6 +1598,17 @@ export interface RemoteTask {
    * not know the field sends the beat at pickup, as for every other task.
    */
   lazyPickupBeat?: boolean | undefined;
+  /**
+   * Ask the worker for automatic step LIVENESS beats: while the handler runs, it sends a step-scoped
+   * {@link Heartbeat} marked {@link Heartbeat.liveness} every this many ms on its own timer, whatever
+   * the handler's code does. The engine sets it on a durably-suspended step (no `timeoutMs`) when the
+   * lost-step recovery is on, so a long step that never calls `log.heartbeat()` still reads as alive
+   * and is never re-dispatched (see `WorkflowEngineDeps.lostStepRecoveryMs`). Absent: no liveness
+   * beats (a step with `timeoutMs` keeps its "max silence of the handler's own beats" meaning). A
+   * worker that does not know the field ignores it and sends none, which the engine treats as "no
+   * evidence".
+   */
+  livenessBeatMs?: number | undefined;
   attempt: number;
   /**
    * The engine instance that dispatched the task and wants its result back, when the transport
@@ -1639,6 +1652,34 @@ export interface Heartbeat {
    * "alive AND advancing: 12/50" instead of inferring liveness from domain tables.
    */
   progress?: unknown;
+  /**
+   * `true` on an automatic LIVENESS beat (see {@link RemoteTask.livenessBeatMs}): the worker's own
+   * timer, not the handler. It carries no {@link progress}, keeps the step's lease and
+   * `lastHeartbeatAt` fresh, and never rearms a `timeoutMs` window (which measures the handler's own
+   * beats). Absent on a pickup or `log.heartbeat()` beat, and on every beat of an older worker.
+   */
+  liveness?: boolean | undefined;
+}
+
+/** One step dispatch {@link Transport.inspectDispatch} looks up. */
+export interface DispatchProbe {
+  runId: string;
+  seq: number;
+  stepId: string;
+  /** The step's handler name. */
+  name: string;
+  /** The routing token the task was sent to. */
+  group: string;
+  /** The attempt the step's checkpoint last dispatched. */
+  attempt: number;
+  /** The dispatch's key (see `dispatch-key.ts`), from which a keyed broker derives the job id. */
+  key: string;
+}
+
+/** What {@link Transport.inspectDispatch} found. `detail` is a short reason for the logs. */
+export interface DispatchPresence {
+  state: 'held' | 'gone' | 'unknown';
+  detail: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,6 +2134,17 @@ export interface Transport {
    * still shows up. Optional, same as {@link readAllWorkerDescriptors}.
    */
   readAllWorkerHeartbeats?(): Promise<WorkerHeartbeat[]>;
+  /**
+   * Whether the broker still holds one step dispatch: the evidence the engine's lost-step recovery
+   * needs before it re-dispatches a silent step (see `WorkflowEngineDeps.lostStepRecoveryMs`).
+   * `held`: the job is queued, delayed or active, so the broker (or its own stalled-job handling)
+   * still delivers it, and a re-dispatch would run the step twice. `gone`: the broker no longer has
+   * it, or holds it only as finished (completed or failed) with no result recorded. `unknown`: it
+   * cannot tell (no deterministic job id for this dispatch, or the lookup failed). MUST NOT throw:
+   * resolve `unknown` instead. Optional: a transport without it never gives the evidence, and its
+   * silent steps are only reported stale.
+   */
+  inspectDispatch?(probe: DispatchProbe): Promise<DispatchPresence>;
 
   // -------------------------------------------------------------------------
   // P4 — store-less read/control/start protocol (spec §6.2, §8). All OPTIONAL:
@@ -2212,6 +2264,13 @@ export interface WorkerAdjust {
  */
 export interface WorkerStatus {
   runtime?: 'node' | 'python' | undefined;
+  /**
+   * `true` when this worker sends automatic step liveness beats when a task asks for them (see
+   * {@link RemoteTask.livenessBeatMs}). The engine's lost-step recovery reads a silent step as lost
+   * only while every live worker of its group says so: a worker without it (an older SDK, a Python
+   * worker) may be running a long step without beating, and its silence proves nothing.
+   */
+  stepLiveness?: boolean | undefined;
   concurrency: WorkerConcurrencyStatus;
   inFlight: number;
   rssBytes?: number | undefined;

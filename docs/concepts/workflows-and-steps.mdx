@@ -406,6 +406,13 @@ Each beat does three things:
   engine persists at most one every 10 seconds per step, with an exemption so the first beat carrying a
   `progress` payload always lands. Call it as often as is convenient; the throttles do the rationing.
 
+You do not have to beat for the step to read as alive. While a dispatched step with no `timeoutMs` runs,
+its worker sends **automatic liveness beats** on its own timer (every 15 s by default), whatever the
+handler's code does, so the [lost-step recovery](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery)
+never mistakes a long step for a lost one. They carry no progress and never erase yours, and they never
+rearm a `timeoutMs` window: that window keeps meaning "the handler's own silence". `log.heartbeat` is
+what adds the progress.
+
 Beat from a **dispatched** step, where there is a worker whose silence is meaningful. Inside `ctx.localStep`
 the body runs in the engine itself, so there is nothing to report liveness to and `log.heartbeat` is a no-op.
 

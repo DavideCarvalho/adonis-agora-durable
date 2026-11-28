@@ -172,8 +172,8 @@ the adapter contract can't count jobs in flight or delayed retries. A task that
 stalls past `maxStalledCount` is failed AND bridged into a retryable failed
 `StepResult` (`remote step worker failed: stalled more than N times`) on
 `@adonisjs/queue` 0.7; on 0.6 the adapter deletes it internally and nothing is
-published, so rely on `timeoutMs` / `remoteRedispatchMs` there. Source:
-`docs/transports/queue.mdx`.
+published, so rely on `timeoutMs` / `remoteRedispatchMs` there (the lost-step
+recovery cannot inspect a `queue` job). Source: `docs/transports/queue.mdx`.
 
 `queue` also carries remote workflow turns (`<prefix>:decisions`,
 `<prefix>:step-events`) and store-less tenant pods: start-run/run-request are

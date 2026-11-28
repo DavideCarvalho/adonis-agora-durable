@@ -118,7 +118,7 @@ A few properties follow from this being queue-based:
   live replica publishes a synthetic **retryable** failed result and the engine's durable retry
   re-dispatches the step. If the **only** worker for a queue dies and never restarts, no stalled-check
   runs at all — that case needs the engine's `remoteRedispatchMs` self-heal (see
-  [lost remote dispatch](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-run-suspends-and-nothing-auto-redrives-it)).
+  [lost remote dispatch](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery)).
 
 <Callout type="info">
 Python workers reach an Adonis engine over the **`bullmq` transport** — the one that speaks the

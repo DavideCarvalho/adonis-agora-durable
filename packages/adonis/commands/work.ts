@@ -2,6 +2,7 @@ import { BaseCommand, flags } from '@adonisjs/core/ace';
 import type { CommandOptions } from '@adonisjs/core/types/ace';
 import { mergeSchedules, runWorkerLoop } from '../src/commands/worker.js';
 import type { DurableConfig } from '../src/define_config.js';
+import { describeLostStepRecovery } from '../src/doctor/checks.js';
 import { WorkflowEngine } from '../src/index.js';
 import { resolveSchedules } from '../src/scheduler.js';
 
@@ -56,7 +57,9 @@ export default class DurableWork extends BaseCommand {
     process.once('SIGINT', onSignal);
     process.once('SIGTERM', onSignal);
 
-    this.logger.info(`durable:work started (interval ${this.interval}ms)`);
+    this.logger.info(
+      `durable:work started (interval ${this.interval}ms; ${describeLostStepRecovery(engine.lostStepRecovery)})`,
+    );
     await runWorkerLoop(engine, {
       intervalMs: this.interval,
       maxIdleIntervalMs: this.maxIdleInterval,

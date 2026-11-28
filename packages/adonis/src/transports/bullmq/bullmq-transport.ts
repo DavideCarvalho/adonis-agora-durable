@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { dispatchKeyOf } from '../../dispatch-key.js';
 import type { WorkerDescriptor } from '../../handshake/descriptor.js';
 import type {
+  DispatchPresence,
+  DispatchProbe,
   GroupHealth,
   Heartbeat,
   RemoteTask,
@@ -989,6 +991,55 @@ export class BullMQTransport implements Transport {
     );
   }
 
+  /**
+   * Whether Redis still holds one keyed step dispatch, for the engine's lost-step recovery (see
+   * {@link Transport.inspectDispatch}). The job id is derived from the dispatch key exactly as
+   * {@link dispatch} set it, and looked up on the token's task queue (and on the other layout's while
+   * a `taskQueueDrain` may still be moving jobs). Queued, delayed or active is `held`: BullMQ delivers
+   * it, and its stalled-job check hands an active job of a dead worker to the next one. Missing (an
+   * eviction, a flush, a removal), or finished with the step still pending (a `failed` job whose
+   * failure never reached the engine, a `completed` one whose result was lost), is `gone`.
+   */
+  async inspectDispatch(probe: DispatchProbe): Promise<DispatchPresence> {
+    const jobId = taskJobId(probe.key);
+    const prefix = this.#effectivePrefix();
+    const names = [this.#taskQueueName(probe.group)];
+    if (this.#drainEnabled) {
+      names.push(
+        this.#taskQueues === 'grouped'
+          ? tasksName(prefix, probe.group)
+          : groupedTasksName(prefix, probe.group),
+      );
+    }
+    const finished: string[] = [];
+    for (const name of names) {
+      const queue = this.#queue(name);
+      if (!queue.getJobState) {
+        return { state: 'unknown', detail: 'the BullMQ queue cannot read job states' };
+      }
+      let state: string;
+      try {
+        state = await queue.getJobState(jobId);
+      } catch (err) {
+        return {
+          state: 'unknown',
+          detail: `job lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      if (HELD_JOB_STATES.has(state)) {
+        return { state: 'held', detail: `job ${jobId} is ${state} on ${name}` };
+      }
+      if (state !== 'unknown') finished.push(`${state} on ${name}`);
+    }
+    return {
+      state: 'gone',
+      detail:
+        finished.length > 0
+          ? `job ${jobId} is ${finished.join(', ')} with the step still pending`
+          : `job ${jobId} is no longer in Redis (evicted, flushed or removed)`,
+    };
+  }
+
   /** engine → workflow worker: a `WorkflowTask` on the workflow's dedicated task queue (same queue a
    *  Python workflow worker consumes). Job name `workflow`; the decision returns on `${P}-decisions`. */
   async dispatchWorkflowTask(task: WorkflowTask): Promise<void> {
@@ -1887,7 +1938,8 @@ export class BullMQTransport implements Transport {
    * the same {@link WorkerStatus} the NestJS fleet stamps.
    */
   #workerStatus(): WorkerStatus {
-    return this.#concurrencyController().snapshot();
+    // `stepLiveness`: this worker sends the automatic step liveness beats a task asks for.
+    return { ...this.#concurrencyController().snapshot(), stepLiveness: true };
   }
 
   /** Refresh EVERY handled routing token's liveness on ONE shared 10s interval until `close()`: one
@@ -3210,10 +3262,26 @@ function taskDispatchOptions(task: RemoteTask): ReturnType<typeof taskJobOptions
   const options = taskJobOptions(task.priority);
   const key = dispatchKeyOf(task);
   if (key === undefined) return options;
-  const esc = (v: string) => v.replaceAll('%', '%25').replaceAll(':', '%3A');
-  const jobId = `task-${esc(key)}`;
+  const jobId = taskJobId(key);
   return { ...options, jobId, deduplication: { id: jobId, ttl: TASK_DEDUPE_TTL_MS } };
 }
+
+/** The BullMQ job id of a keyed step dispatch (see {@link taskDispatchOptions}). */
+function taskJobId(key: string): string {
+  const esc = (v: string) => v.replaceAll('%', '%25').replaceAll(':', '%3A');
+  return `task-${esc(key)}`;
+}
+
+/** The job states in which BullMQ still delivers a task job (or recovers it as stalled). */
+const HELD_JOB_STATES = new Set([
+  'active',
+  'waiting',
+  'wait',
+  'delayed',
+  'prioritized',
+  'paused',
+  'waiting-children',
+]);
 
 /** Default `taskQueueDrain.intervalMs`: how often the other layout's queues are checked for jobs. */
 const DEFAULT_DRAIN_CHECK_INTERVAL_MS = 60_000;

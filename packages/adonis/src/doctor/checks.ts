@@ -373,6 +373,67 @@ export function checkSingleCopy(
   };
 }
 
+/** The lost-step recovery an engine runs (see `WorkflowEngine.lostStepRecovery`). */
+export interface LostStepRecoverySetting {
+  mode: 'evidence' | 'lease' | 'off';
+  windowMs?: number | undefined;
+  max: number;
+}
+
+function minutes(ms: number): string {
+  return ms % 60_000 === 0 ? `${ms / 60_000} min` : `${Math.round(ms / 1000)} s`;
+}
+
+/** One line for the `durable:work` boot banner and the doctor. */
+export function describeLostStepRecovery(setting: LostStepRecoverySetting): string {
+  if (setting.mode === 'off') return 'lost-step recovery off';
+  const window = minutes(setting.windowMs ?? 0);
+  return setting.mode === 'lease'
+    ? `lost-step recovery: remoteRedispatchMs lease, ${window} of silence alone, max ${setting.max} re-dispatches`
+    : `lost-step recovery: after ${window} of silence, with evidence (live workers beat + broker lost the job), max ${setting.max} re-dispatches`;
+}
+
+/**
+ * The lost-step recovery `config/durable.ts` asks for, without an engine: `lostStepRecoveryMs`
+ * (default 10 min, `0` off), replaced by `remoteRedispatchMs` when that is set.
+ */
+export function lostStepRecoveryOf(config: AnyConfig | undefined): LostStepRecoverySetting {
+  const max = Math.max(1, Number(config?.remoteRedispatchMax ?? 10) || 10);
+  const lease = Number(config?.remoteRedispatchMs ?? 0);
+  if (Number.isFinite(lease) && lease > 0) return { mode: 'lease', windowMs: lease, max };
+  const raw = config?.lostStepRecoveryMs;
+  const window = raw === undefined || !Number.isFinite(raw) || raw < 0 ? 600_000 : Number(raw);
+  return window > 0 ? { mode: 'evidence', windowMs: window, max } : { mode: 'off', max };
+}
+
+/**
+ * `durable.lost-step-recovery`: how a remote step whose job was lost (a crashed worker, a Redis
+ * eviction) gets back on its feet. Informational, except a warning when it is off with nothing else
+ * in its place.
+ */
+export function checkLostStepRecovery(config: AnyConfig | undefined): AgoraDoctorResult {
+  const setting = lostStepRecoveryOf(config);
+  const docs = `${DOCS}/reliability/failure-modes`;
+  if (setting.mode === 'off') {
+    return {
+      status: 'warn',
+      message:
+        'Lost-step recovery is off (`lostStepRecoveryMs: 0`, no `remoteRedispatchMs`): a remote step whose job is lost stays pending until someone re-drives it, and an `overlap: "skip"` schedule stops firing meanwhile.',
+      fix: 'Remove `lostStepRecoveryMs: 0` from config/durable.ts (the default recovers with evidence after 10 min), or watch `durable:runs --stale`.',
+      docs,
+    };
+  }
+  return {
+    status: 'ok',
+    message: `${describeLostStepRecovery(setting)}.${
+      setting.mode === 'evidence'
+        ? ' The `bullmq` and `db` transports can show a job is gone; with the `queue` transport, or a Python worker live on a group, a silent step is only reported stale (`durable:runs --stale`).'
+        : ''
+    }`,
+    docs,
+  };
+}
+
 /** The checks `@adonis-agora/durable`'s provider registers. */
 export const durableDoctorChecks: AgoraDoctorCheck[] = [
   {
@@ -386,6 +447,12 @@ export const durableDoctorChecks: AgoraDoctorCheck[] = [
     lib: 'durable',
     title: 'Transports built at boot and on demand',
     run: (app) => checkTransports(durableConfig(app)),
+  },
+  {
+    id: 'durable.lost-step-recovery',
+    lib: 'durable',
+    title: 'Lost-step recovery',
+    run: (app) => checkLostStepRecovery(durableConfig(app)),
   },
   {
     id: 'durable.single-copy',

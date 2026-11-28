@@ -422,6 +422,11 @@ export default class DurableProvider {
         ...(config.remoteRedispatchMax !== undefined
           ? { remoteRedispatchMax: config.remoteRedispatchMax }
           : {}),
+        // The evidence-gated lost-step recovery (see BaseDurableConfig.lostStepRecoveryMs) — on by
+        // default in the engine; `0` turns it off.
+        ...(config.lostStepRecoveryMs !== undefined
+          ? { lostStepRecoveryMs: config.lostStepRecoveryMs }
+          : {}),
         // Liveness window of a remote workflow turn (see BaseDurableConfig.remoteAdvanceSilenceMs).
         ...(config.remoteAdvanceSilenceMs !== undefined
           ? { remoteAdvanceSilenceMs: config.remoteAdvanceSilenceMs }
