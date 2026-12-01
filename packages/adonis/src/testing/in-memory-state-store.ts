@@ -484,7 +484,7 @@ export class InMemoryStateStore implements StateStore {
     const cp = this.checkpoints.get(this.key(runId, seq));
     if (!cp) return;
     cp.lastHeartbeatAt = at;
-    cp.heartbeatProgress = progress;
+    if (progress !== undefined) cp.heartbeatProgress = progress;
   }
 
   async listIncompleteRuns(namespace?: string): Promise<WorkflowRun[]> {

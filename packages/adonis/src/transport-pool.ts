@@ -1,5 +1,7 @@
 import type { WorkerDescriptor } from './handshake/descriptor.js';
 import type {
+  DispatchPresence,
+  DispatchProbe,
   GroupHealth,
   Heartbeat,
   NamedTransport,
@@ -231,6 +233,42 @@ export class TransportPool {
       depth: reports.reduce((sum, r) => sum + r.depth, 0),
       liveWorkers: reports.flatMap((r) => r.liveWorkers),
     };
+  }
+
+  /**
+   * Whether the pool's brokers still hold one step dispatch (see {@link Transport.inspectDispatch}).
+   * The dispatch may sit on any member (a failed dispatch fails over to the next), so it is `gone`
+   * only when EVERY member can look and none holds it: one that holds it wins (`held`), and one that
+   * cannot look (no `inspectDispatch`, or `unknown`) leaves it `unknown`. A pinned transport built on
+   * demand is built first, so it is asked too.
+   */
+  async inspectDispatch(probe: DispatchProbe, preferId?: string): Promise<DispatchPresence> {
+    if (preferId && this.isOnDemand(preferId)) await this.ensure(preferId).catch(() => undefined);
+    if (this.transports.length === 0) return { state: 'unknown', detail: 'no transport' };
+    const reports = await Promise.all(
+      this.transports.map(async ({ id, transport }): Promise<DispatchPresence & { id: string }> => {
+        if (!transport.inspectDispatch) {
+          return { id, state: 'unknown', detail: `transport "${id}" cannot inspect its jobs` };
+        }
+        try {
+          return { id, ...(await transport.inspectDispatch(probe)) };
+        } catch (err) {
+          return {
+            id,
+            state: 'unknown',
+            detail: `transport "${id}" lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }),
+    );
+    const multi = reports.length > 1;
+    const label = (r: { id: string; detail: string }) =>
+      multi ? `${r.id}: ${r.detail}` : r.detail;
+    const held = reports.find((r) => r.state === 'held');
+    if (held) return { state: 'held', detail: label(held) };
+    const unknown = reports.find((r) => r.state === 'unknown');
+    if (unknown) return { state: 'unknown', detail: label(unknown) };
+    return { state: 'gone', detail: reports.map(label).join('; ') };
   }
 
   /** Distinct worker groups with a live heartbeat, merged across every transport that can report it. */

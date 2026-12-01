@@ -913,7 +913,8 @@ export class LucidStateStore implements StateStore {
       .andWhere('seq', seq)
       .update({
         last_heartbeat_at: at.getTime(),
-        heartbeat_progress: progress === undefined ? null : JSON.stringify(progress),
+        // A beat without progress (the pickup beat, an automatic liveness beat) keeps the stored one.
+        ...(progress === undefined ? {} : { heartbeat_progress: JSON.stringify(progress) }),
       });
   }
 

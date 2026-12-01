@@ -10,7 +10,8 @@ description: >-
   the dead-letter queue (maxRecoveryAttempts, deadLetterWorkflow, deadLetter()
   method, onDead, retryWithInput), retention (maxAge/maxCount policies), the
   stuck-run playbook (stranded signature, redispatchPending,
-  remoteRedispatchMs, remoteAdvanceSilenceMs for remote workflow turns), ace ops commands (durable:work, durable:runs, durable:runs:retry --stale), and
+  lostStepRecoveryMs with automatic step liveness beats, remoteRedispatchMs,
+  remoteAdvanceSilenceMs for remote workflow turns), ace ops commands (durable:work, durable:runs, durable:runs:retry --stale), and
   the testing harness (createTestEngine, tick, failOnce, conformance kits).
 license: MIT
 metadata:
@@ -203,8 +204,10 @@ Source: `docs/reliability/retention.mdx`.
 
 ### Pattern 4 — the stuck-run playbook
 
-A lost remote dispatch does **not** self-heal by default: the run cycles
-`suspended → reconcile → suspended` forever with no error. The stranded
+A lost remote dispatch self-heals by default only with evidence nobody runs
+it (the lost-step recovery in the nets below): otherwise the run cycles
+`suspended → reconcile → suspended` with no error, leaving the step to
+`durable:runs --stale` / `onStalled`. The stranded
 signature: status `suspended`, stale `updatedAt`, newest checkpoint
 `kind: 'remote' / status: 'pending'`, old `enqueuedAt`. Find it, then heal it:
 
@@ -233,16 +236,36 @@ export default class OpsController {
 }
 ```
 
-Three nets, in preference order:
-1. Per-step `timeoutMs` (+ heartbeat-aware liveness; split queue wait with
+The nets:
+1. The LOST-STEP RECOVERY, on by default (`lostStepRecoveryMs`, default 600 000 =
+   10 min; `0` turns it off). Workers send automatic liveness beats while a step
+   with no `timeoutMs` runs (`RemoteTask.livenessBeatMs`, every 15 s at the
+   default; marked `liveness`, no progress, never rearm `timeoutMs`), so a long
+   step that never calls `log.heartbeat()` still reads as alive. A `pending`
+   step is re-dispatched (same `stepId`, `attempts + 1`, bounded by
+   `remoteRedispatchMax`, default 10, then `remote_step_lost`) only when it has
+   had no heartbeat for the window AND every live worker of its group sends
+   liveness beats (`WorkerStatus.stepLiveness`) AND the broker no longer holds
+   the job (`Transport.inspectDispatch` → `gone`: `bullmq` looks the job up by
+   its dispatch-key id — missing/completed/failed; `db` checks the task row;
+   `queue`/in-process cannot tell). Also waits out a boot grace (2 min). Without
+   that evidence it only logs why and leaves the step to `durable:runs --stale`
+   / `onStalled`. Runs in the run's replay under the run lease (one re-dispatch
+   across replicas); a late result of the lost attempt is dropped by the
+   conditional settle. Does not cover a polyglot `call` fan-out. A custom
+   transport gives the evidence by implementing `inspectDispatch` (never
+   throws) and running handlers through `runStepHandler` (it sends the beats)
+   with `stepLiveness: true` on its worker heartbeat status.
+2. Per-step `timeoutMs` (+ heartbeat-aware liveness; split queue wait with
    `pickupTimeoutMs`) — but its timer dies with the coordinating process.
-2. Engine-level `remoteRedispatchMs` / `remoteRedispatchMax` (default bound 10;
-   fails the step with `RemoteStepError` code `'remote_step_lost'` beyond it) —
-   must exceed the longest legitimate step; steps must be idempotent. It leases
-   the pending checkpoint (`wakeAt`; a step fan's rows are written with it at send),
-   a worker's heartbeat RENEWS that lease, and
-   it covers a polyglot `call` fan-out (`ctx.gather_calls`) as well as `ctx.step`.
-3. `engine.redispatchPending(runId)` — the operator escape hatch, safe on a
+3. Engine-level `remoteRedispatchMs` / `remoteRedispatchMax` — REPLACES the
+   recovery with silence alone (no evidence), for the `queue` transport or a
+   Python fleet. Must exceed the longest legitimate step of a worker that does
+   not beat; steps must be idempotent. It leases the pending checkpoint
+   (`wakeAt`; a step fan's rows are written with it at send), a worker's
+   heartbeat (liveness beats included) RENEWS that lease, and it covers a
+   polyglot `call` fan-out (`ctx.gather_calls`) as well as `ctx.step`.
+4. `engine.redispatchPending(runId)` — the operator escape hatch, safe on a
    healthy run (only touches already-pending checkpoints).
 
 Remote (polyglot) workflow TURNS have their own net: `remoteAdvanceSilenceMs`
@@ -291,12 +314,13 @@ call. Source: `docs/testing.mdx`.
 
 ## Common mistakes
 
-### CRITICAL assuming a lost remote dispatch self-heals
+### CRITICAL assuming every lost remote dispatch self-heals
 
 Wrong:
 
 ```ts
-// Deploy and hope: the run stays suspended, its remote step pending forever.
+// A Python worker (or an older @adonis-agora/durable) serves the step group, or
+// the transport is `queue`: expecting the default recovery to re-dispatch.
 ```
 
 Correct:
@@ -304,16 +328,18 @@ Correct:
 ```ts
 import { defineConfig } from '@adonis-agora/durable'
 
-export default defineConfig({
-  remoteRedispatchMs: 30 * 60_000, // opt in explicitly
-  remoteRedispatchMax: 10,
-})
-// or per-step timeoutMs — or engine.redispatchPending(runId) right now
+// Default: evidence-gated recovery after 10 min of silence (bullmq, db).
+export default defineConfig({ lostStepRecoveryMs: 10 * 60_000 })
+// Where no evidence can be had (queue transport, Python workers), opt into
+// silence alone — window above the longest legitimate step:
+// defineConfig({ remoteRedispatchMs: 30 * 60_000, remoteRedispatchMax: 10 })
+// or engine.redispatchPending(runId) right now
 ```
 
-Mechanism: the periodic reconcile replays straight back into the "still pending"
-guard and re-suspends rather than re-dispatching, because the engine cannot tell
-a dead worker from a slow one. The docs state this is deliberate ("by design").
+Mechanism: the recovery re-dispatches only when every live worker of the group
+sends liveness beats and the broker shows the job gone; otherwise the reconcile
+replay re-suspends (logging `is not re-dispatched: <reason>` once per attempt),
+because the engine cannot tell a dead worker from a slow one that does not beat.
 Source: `docs/reliability/failure-modes.mdx`.
 
 ### HIGH tuning detection windows below the slowest real step
@@ -334,8 +360,10 @@ import { defineConfig } from '@adonis-agora/durable'
 export default defineConfig({ remoteRedispatchMs: 30 * 60_000, remoteRedispatchMax: 10 })
 ```
 
-Mechanism: once a pending checkpoint ages past the window the SAME `stepId` is
-re-dispatched — a slow-but-live worker's step double-executes. Both requirements
+Mechanism: once a pending checkpoint goes silent past the window the SAME
+`stepId` is re-dispatched — a slow-but-live worker that does not beat (an older
+SDK, Python) double-executes. Current TS workers beat automatically, which
+renews the lease. Both requirements
 are non-negotiable in the docs: window > longest legitimate step, and idempotent
 steps. Source: `docs/reliability/failure-modes.mdx`.
 

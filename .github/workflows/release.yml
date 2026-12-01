@@ -279,6 +279,10 @@ jobs:
             exit 1
           fi
           pnpm changeset version --snapshot beta
+        env:
+          # @changesets/changelog-github reads the PR/author of each changeset (the job's
+          # `pull-requests: read`); without a token it aborts the snapshot before anything is versioned.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build all packages
         run: pnpm --filter './packages/*' build

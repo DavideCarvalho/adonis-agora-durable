@@ -108,9 +108,14 @@ Better still, use the built-in `compensate` option ([Sagas](/docs/durable/reliab
 
 - **A timer that never fires** — see [the next entry](#timers-sleeps-and-schedules-never-fire).
 - **A signal token mismatch.** `waitForSignal(token)` waits on a global string, not a run-scoped one. A sender that spells the token differently delivers to nobody — the payload is buffered under its own token and waits for a matching waiter that never comes. Derive the token from something both sides know (`approve:${orderId}`).
-- **A lost remote dispatch.** The worker died holding the job, or the transport dropped it: the step's checkpoint sits `pending` forever and, by design, the engine will not guess that a slow worker is dead. That is [the stranded signature](/docs/durable/reliability/failure-modes#the-stranded-signature).
+- **A lost remote dispatch.** The worker died holding the job, or the transport dropped it (a Redis eviction under `maxmemory` is the classic one): the step's checkpoint sits `pending`. That is [the stranded signature](/docs/durable/reliability/failure-modes#the-stranded-signature). The [lost-step recovery](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery) re-dispatches it by itself once it has sent no heartbeat for `lostStepRecoveryMs` (10 minutes by default) **and** there is evidence nobody runs it: every live worker of its group sends liveness beats, and the broker no longer holds the job. When it cannot prove that, it says why, once per attempt, in a warning: `step "…" of run … is silent — no heartbeat for 14m (window 10m) — but is not re-dispatched: <reason>`. The reasons, and what to do:
+  - *live worker(s) … do not send liveness beats* — a worker of an older version, or a Python worker, is live on the group and could be running the step without beating. Upgrade it; until then the engine will not guess.
+  - *the broker cannot tell* / *cannot inspect its jobs* — the `queue` transport, or a lookup that failed. Set `remoteRedispatchMs` (silence alone) if the step is idempotent and its longest run is known.
+  - no line at all, yet the step stays `pending` — the broker still holds the job (queued behind a backlog, or an `active` BullMQ job whose worker died: BullMQ's stalled-job check hands it to the next worker of that queue, so start one), or the recovery is off (`lostStepRecoveryMs: 0`; `node ace agora:doctor` shows the setting, and `durable:work` prints it at boot).
 
-**Fix:** deliver the right signal (`engine.signal(token, payload)`); for a stranded step, `engine.redispatchPending(runId)` re-enqueues its pending remote checkpoints now, and `remoteRedispatchMs` self-heals future ones. `node ace durable:runs --stale` lists the candidates, and `engine.onStalled` pages you about them. If the wait can never be satisfied, cancel the run.
+  A run that stays suspended this way also stops an `overlap: 'skip'` schedule from firing: every later window sees it in flight.
+
+**Fix:** deliver the right signal (`engine.signal(token, payload)`); for a stranded step the recovery could not prove lost, `engine.redispatchPending(runId)` (or `node ace durable:runs:redispatch <runId>`) re-enqueues its pending remote checkpoints now. `node ace durable:runs --stale` lists the candidates, and `engine.onStalled` pages you about them. If the wait can never be satisfied, cancel the run.
 
 ## Timers, sleeps and schedules never fire
 
@@ -161,10 +166,10 @@ Better still, use the built-in `compensate` option ([Sagas](/docs/durable/reliab
 **Cause:** rarely a completed step re-running on replay — a `completed` checkpoint short-circuits replay. The usual suspects:
 
 - **The side effect lives in the workflow body**, not in a step. The body re-runs from the top on every replay; only step results are checkpointed.
-- **A redelivery window shorter than a silence.** On the queue transport, claims are renewed while a step runs, so only a worker that stops renewing — crashed, or its event loop blocked longer than `stalledThresholdMs` — gets its job re-delivered; the transport reports that to `onError` as `lost N of M claim(s)`. Likewise `remoteRedispatchMs` below a step's real duration re-dispatches a live, non-heartbeating step.
+- **A redelivery window shorter than a silence.** On the queue transport, claims are renewed while a step runs, so only a worker that stops renewing — crashed, or its event loop blocked longer than `stalledThresholdMs` — gets its job re-delivered; the transport reports that to `onError` as `lost N of M claim(s)`. Likewise `remoteRedispatchMs` below a step's real duration re-dispatches a live step whose worker does not beat (an older version, Python); a worker of this version beats automatically while the step runs, which renews the lease. The default lost-step recovery never re-dispatches a step whose worker beats, and asks the broker before it re-dispatches a silent one.
 - **A crash between the work and its checkpoint.** If a process dies after a worker ran a step but before its result was recorded, the step runs again on recovery. That is inherent to at-least-once execution.
 
-**Fix:** move side effects into `ctx.localStep` / `ctx.step` (or `ctx.sideEffect` for a value); raise `stalledThresholdMs` above the longest event-loop block and `remoteRedispatchMs` above the longest legitimate step; make handlers idempotent on the stable `stepId` (`runId:seq`) they receive.
+**Fix:** move side effects into `ctx.localStep` / `ctx.step` (or `ctx.sideEffect` for a value); raise `stalledThresholdMs` above the longest event-loop block and `remoteRedispatchMs` above the longest legitimate step of a worker that does not beat; make handlers idempotent on the stable `stepId` (`runId:seq`) they receive.
 
 ## A `node ace` command hangs, or waits forever for a step
 

@@ -42,10 +42,18 @@ export default defineConfig({
   // leaseMs: 30_000,
 
   /**
-   * Opt-in self-heal net for a remote step whose dispatched job was LOST (worker crashed mid-step, or
-   * the transport dropped it) and has no per-step \`timeoutMs\`. Off by default — turn it on only once
-   * \`remoteRedispatchMs\` comfortably exceeds the longest legitimate run of any such step, and every
-   * step is idempotent (a re-dispatch can double-run a step whose original job was merely slow).
+   * Lost-step recovery (on by default): a remote step with no \`timeoutMs\` that has sent no heartbeat
+   * for this long (workers beat automatically while a step runs) is re-dispatched, but only with proof
+   * nobody runs it: every live worker of its group beats, and the broker no longer holds the job.
+   * \`0\` turns it off. Steps must be idempotent on their stepId (the contract of every re-delivery).
+   */
+  // lostStepRecoveryMs: 10 * 60 * 1000,
+
+  /**
+   * Opt-in silence-only self-heal that REPLACES the recovery above: re-dispatch a step pending past
+   * \`remoteRedispatchMs\` with no heartbeat, with no evidence asked. For a transport that cannot
+   * inspect its jobs (\`queue\`) or a fleet with Python workers; the window must exceed the longest
+   * legitimate run of a step that never beats.
    */
   // remoteRedispatchMs: 5 * 60 * 1000,
   // remoteRedispatchMax: 10,

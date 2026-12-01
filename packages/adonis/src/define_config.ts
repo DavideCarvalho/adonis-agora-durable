@@ -401,14 +401,37 @@ export interface BaseDurableConfig {
    * where you can (tighter, heartbeat-aware); this is the store-driven net for no-timeout steps that
    * must survive a lost dispatch. The engine's `redispatchPending(runId)` is the manual counterpart
    * for an operator to re-drive a stuck run by hand.
+   *
+   * Setting it REPLACES the default evidence-gated {@link BaseDurableConfig.lostStepRecoveryMs}: silence
+   * alone re-dispatches, with no broker or fleet evidence asked. Use it where that evidence cannot be
+   * had (the `queue` transport, a group served by Python workers). Workers of this version beat
+   * automatically while a step runs, which renews the lease, so for them the window only has to cover
+   * a crashed worker's silence; for a worker that does not, it still has to exceed the step's run.
    */
   remoteRedispatchMs?: number;
   /**
-   * Max times {@link BaseDurableConfig.remoteRedispatchMs} re-dispatches one lost remote step before
-   * giving up and failing it (`code: 'remote_step_lost'`), so the run fails / dead-letters instead of
-   * re-dispatching forever. Default 10. Ignored when `remoteRedispatchMs` is unset.
+   * Max times one lost remote step is re-dispatched (by {@link BaseDurableConfig.lostStepRecoveryMs}
+   * or {@link BaseDurableConfig.remoteRedispatchMs}) before it is failed (`code: 'remote_step_lost'`),
+   * so the run fails / dead-letters instead of re-dispatching forever. Default 10.
    */
   remoteRedispatchMax?: number;
+  /**
+   * Window (ms) of the LOST-STEP RECOVERY, on by default (600 000, 10 min; `0` turns it off). While a
+   * remote step with no `timeoutMs` runs, its worker sends automatic liveness beats (every 15 s at the
+   * default window), whatever the step's code does, so a long step that never calls
+   * `log.heartbeat()` still reads as alive. A step `pending` with no heartbeat for this window is
+   * re-dispatched (same stepId, next attempt, bounded by {@link BaseDurableConfig.remoteRedispatchMax})
+   * only with positive evidence nobody runs it: every live worker of its group sends liveness beats
+   * (an older or Python worker may be running it silently) and the broker no longer holds the job (the
+   * `bullmq` transport looks the job up in Redis, the `db` transport its task row; the `queue`
+   * transport cannot tell). Without that evidence nothing is re-dispatched and the step shows in
+   * `durable:runs --stale` / `engine.onStalled`. It runs in the run's own replay under the run lease,
+   * so two engine replicas never re-dispatch the same step, and a late result of the lost attempt is
+   * dropped by the settle. Steps must be idempotent on their stepId, as for any re-delivery.
+   * {@link BaseDurableConfig.remoteRedispatchMs}, when set, replaces it (silence alone, no evidence);
+   * a step with `timeoutMs` keeps its in-memory window.
+   */
+  lostStepRecoveryMs?: number;
   /**
    * Fallback re-drive window (ms) for a run suspended on an EVENT (a child, a signal, a
    * `waitForEvent`, a remote step with no `timeoutMs`) whose wake-up was lost — the delivering pod

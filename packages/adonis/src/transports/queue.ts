@@ -925,7 +925,7 @@ export class QueueTransport implements Transport, ControlPlane {
       this.#beatsInFlight.add(t);
       const now = Date.now();
       const key = workerHeartbeatKey(this.#effectivePrefix(), t, this.#instanceId);
-      const value = heartbeatKeyValue(now, this.#controller.snapshot());
+      const value = heartbeatKeyValue(now, { ...this.#controller.snapshot(), stepLiveness: true });
       const write = Promise.resolve()
         .then(() => this.#workerKeys.put(key, value, now + ttlMs))
         .catch((err) => this.#onError(err))

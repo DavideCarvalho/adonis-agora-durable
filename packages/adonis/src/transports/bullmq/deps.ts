@@ -44,6 +44,12 @@ export interface QueueLike {
    * grouped task queue cannot be read and every handler reports the queue's depth as zero.
    */
   getJobs?(types: string[], start?: number, end?: number): Promise<Array<JobLike | undefined>>;
+  /**
+   * The state of one job (`active`, `waiting`, `delayed`, `prioritized`, `waiting-children`,
+   * `completed`, `failed`), or `unknown` when the queue has no such job. Optional: without it the
+   * transport cannot tell the engine's lost-step recovery whether a dispatch is still held.
+   */
+  getJobState?(jobId: string): Promise<string>;
   close(): Promise<unknown>;
 }
 

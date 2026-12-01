@@ -643,6 +643,38 @@ const LEASE_RECHECK_SLACK_MS = 100;
  */
 const REMOTE_TURN_REDRIVE_MS = 1_000;
 
+/** Default {@link WorkflowEngineDeps.lostStepRecoveryMs}: 10 minutes of silence. */
+export const DEFAULT_LOST_STEP_RECOVERY_MS = 600_000;
+
+/**
+ * How long after boot an engine waits before its lost-step recovery acts, at most (capped at the
+ * window): a step that finished while every engine was down has its result waiting on the results
+ * queue, and its job is already gone (removed on completion), so it must be consumed first.
+ */
+const LOST_STEP_BOOT_GRACE_MS = 120_000;
+
+/** The slowest automatic liveness beat the engine asks a worker for (see {@link livenessBeatInterval}). */
+const MAX_LIVENESS_BEAT_MS = 15_000;
+
+/** The longest gap between two persisted pure-liveness beats of one step (see `persistHeartbeat`). */
+const MAX_LIVENESS_PERSIST_MS = 60_000;
+
+/**
+ * The automatic liveness beat interval for a silence window: a fortieth of it, between 1 s and
+ * {@link MAX_LIVENESS_BEAT_MS} (15 s for the 10-minute default), so a running step beats dozens of
+ * times per window and one lost beat never matters.
+ */
+function livenessBeatInterval(windowMs: number): number {
+  return Math.min(MAX_LIVENESS_BEAT_MS, Math.max(1_000, Math.round(windowMs / 40)));
+}
+
+/** `ms` as a short human duration for a log line (`42s`, `12m`, `3h`). */
+function shortDuration(ms: number): string {
+  if (ms < 120_000) return `${Math.round(ms / 1000)}s`;
+  if (ms < 7_200_000) return `${Math.round(ms / 60_000)}m`;
+  return `${Math.round(ms / 3_600_000)}h`;
+}
+
 /**
  * The most entries a per-step in-memory throttle/fallback map keeps (heartbeat writes, lease
  * re-arms, admitted queues). Each entry is a few dozen bytes; the cap is there so a long-lived pod
@@ -841,6 +873,9 @@ export interface WorkflowEngineDeps {
    * longest such step and the step MUST be idempotent. Prefer a per-step `timeoutMs` (tighter,
    * heartbeat-aware) where you can; this is the store-driven net for no-timeout steps that must
    * survive a lost dispatch. {@link WorkflowEngine.redispatchPending} is the manual counterpart.
+   * When set it REPLACES the evidence-gated {@link lostStepRecoveryMs} (silence alone re-dispatches);
+   * a worker's automatic liveness beats renew its lease, so a running step of a current worker is
+   * never re-dispatched under it either.
    */
   remoteRedispatchMs?: number | undefined;
   /**
@@ -866,6 +901,27 @@ export interface WorkflowEngineDeps {
    * instead of re-dispatching forever. Default 10. Ignored when `remoteRedispatchMs` is unset.
    */
   remoteRedispatchMax?: number | undefined;
+  /**
+   * Window (ms) of the evidence-gated LOST-STEP RECOVERY for a remote step with no `timeoutMs`
+   * (durably suspended on its result). Default 600 000 (10 min); `0` turns it off. A `pending` step
+   * is re-dispatched (same `stepId`, `attempts + 1`, at-least-once like any re-delivery, bounded by
+   * {@link remoteRedispatchMax}) only when BOTH hold:
+   *  - it has been silent for this window: no heartbeat since its dispatch, while the engine asks
+   *    every such step's worker for automatic liveness beats ({@link RemoteTask.livenessBeatMs}), so
+   *    a step that is still running keeps beating however long it runs and whatever its code does;
+   *  - there is positive evidence nobody runs it: every live worker of its group sends liveness
+   *    beats (its silence then means "not running", not "an older worker that never beats"), and the
+   *    broker no longer holds the job ({@link Transport.inspectDispatch} says `gone`: evicted,
+   *    removed, or finished with no result recorded).
+   * When the evidence cannot be had (a transport that cannot inspect its jobs, an older or Python
+   * worker live on the group) nothing is re-dispatched: the step stays `pending` and is reported by
+   * `durable:runs --stale` / {@link WorkflowEngine.onStalled}, as before. The recovery runs inside the
+   * run's own replay (the `reconcileMs` re-drive, under the run lease), so two replicas never
+   * re-dispatch the same step, and a late result of the lost attempt finds the step settled and is
+   * dropped. {@link remoteRedispatchMs}, when set, replaces it with its silence-only lease, and a
+   * step with `timeoutMs` keeps its own in-memory liveness window.
+   */
+  lostStepRecoveryMs?: number | undefined;
   /**
    * Opt-in liveness window (ms) for a remote workflow TURN. A dispatched turn whose decision has not
    * landed, and whose worker has sent no run-scoped {@link Heartbeat}, within this window is presumed
@@ -1127,6 +1183,10 @@ export class WorkflowEngine {
   private readonly remoteRedispatchMs: number | undefined;
   private readonly remoteResultPollMs: number;
   private readonly remoteRedispatchMax: number;
+  /** The lost-step recovery window (see {@link WorkflowEngineDeps.lostStepRecoveryMs}); `undefined` = off. */
+  private readonly lostStepRecoveryMs: number | undefined;
+  /** `stepId|attempts` of the silent steps the recovery already logged it would not re-dispatch. */
+  private readonly lostStepSkipsLogged = new Map<string, true>();
   private readonly remoteAdvanceSilenceMs: number | undefined;
   private readonly waitForRunPollMs: number;
   private readonly webhookUrl?: ((token: string) => string) | undefined;
@@ -1422,6 +1482,13 @@ export class WorkflowEngine {
     // Opt-in: unset (or 0) leaves the by-design "re-suspend a lost dispatch, never re-dispatch" behavior.
     this.remoteRedispatchMs = deps.remoteRedispatchMs || undefined;
     this.remoteRedispatchMax = Math.max(1, deps.remoteRedispatchMax ?? 10);
+    // On by default (evidence-gated, see WorkflowEngineDeps.lostStepRecoveryMs): `0` turns it off, a
+    // non-finite or negative value falls back to the default.
+    const recovery = deps.lostStepRecoveryMs;
+    this.lostStepRecoveryMs =
+      recovery === undefined || !Number.isFinite(recovery) || recovery < 0
+        ? DEFAULT_LOST_STEP_RECOVERY_MS
+        : recovery || undefined;
     const resultPoll = deps.remoteResultPollMs;
     this.remoteResultPollMs =
       resultPoll !== undefined && Number.isFinite(resultPoll) && resultPoll >= 0
@@ -1547,8 +1614,14 @@ export class WorkflowEngine {
           return;
         }
         const reset = this.heartbeatResets.get(beat.stepId);
-        if (reset) reset(beat.at);
-        else await this.rearmStepLease(beat.runId, beat.seq);
+        // An automatic liveness beat never rearms a `timeoutMs` window, which measures the handler's
+        // own beats (the engine does not ask such a step for them; this guards a worker that sends
+        // them anyway).
+        if (reset) {
+          // …nor is it persisted where that window could read it back (its cross-instance salvage).
+          if (beat.liveness) return;
+          reset(beat.at);
+        } else await this.rearmStepLease(beat.runId, beat.seq);
         this.persistHeartbeat(beat);
       },
       // A remote workflow worker streams each local step's lifecycle (running → completed/failed) so
@@ -2279,6 +2352,51 @@ export class WorkflowEngine {
     this.admission.register(config);
   }
 
+  /**
+   * The silence window a durably-suspended step is judged by: {@link remoteRedispatchMs} when set
+   * (its lease), else the lost-step recovery's. `undefined` when neither is on, and then no liveness
+   * beats are asked for.
+   */
+  private get stepSilenceWindowMs(): number | undefined {
+    return this.remoteRedispatchMs ?? this.lostStepRecoveryMs;
+  }
+
+  /** The {@link RemoteTask.livenessBeatMs} a durably-suspended step is dispatched with, if any. */
+  private get livenessBeatMs(): number | undefined {
+    const window = this.stepSilenceWindowMs;
+    return window === undefined ? undefined : livenessBeatInterval(window);
+  }
+
+  /**
+   * The persist throttle of a pure liveness beat: a tenth of the silence window, at most
+   * {@link MAX_LIVENESS_PERSIST_MS} and never less than `heartbeatPersistThrottleMs`. One write a
+   * minute per running step for the 10-minute default, and the persisted `lastHeartbeatAt` is then at
+   * most a minute (plus one beat) behind, far inside the window.
+   */
+  private get livenessPersistMs(): number {
+    const window = this.stepSilenceWindowMs ?? 0;
+    return Math.max(
+      this.heartbeatPersistThrottleMs,
+      Math.min(MAX_LIVENESS_PERSIST_MS, Math.floor(window / 10)),
+    );
+  }
+
+  /**
+   * The lost-step recovery as configured, for the boot line and the doctor: its window, and how a
+   * silent step is judged. `mode` is `evidence` (the default: re-dispatch only with proof nobody runs
+   * the step), `lease` ({@link WorkflowEngineDeps.remoteRedispatchMs}: re-dispatch on silence alone)
+   * or `off`.
+   */
+  get lostStepRecovery(): { mode: 'evidence' | 'lease' | 'off'; windowMs?: number; max: number } {
+    if (this.remoteRedispatchMs != null) {
+      return { mode: 'lease', windowMs: this.remoteRedispatchMs, max: this.remoteRedispatchMax };
+    }
+    if (this.lostStepRecoveryMs != null) {
+      return { mode: 'evidence', windowMs: this.lostStepRecoveryMs, max: this.remoteRedispatchMax };
+    }
+    return { mode: 'off', max: this.remoteRedispatchMax };
+  }
+
   /** Last persisted beat per stepId (time + whether it carried progress) — the write throttle for
    *  {@link persistHeartbeat}. */
   private readonly heartbeatPersists = new Map<string, { at: number; hadProgress: boolean }>();
@@ -2303,12 +2421,10 @@ export class WorkflowEngine {
     const last = this.heartbeatPersists.get(id);
     const upgradesToProgress =
       beat.progress !== undefined && last !== undefined && !last.hadProgress;
-    if (
-      last !== undefined &&
-      now - last.at < this.heartbeatPersistThrottleMs &&
-      !upgradesToProgress
-    )
-      return;
+    // A pure liveness beat only has to keep `lastHeartbeatAt` well inside the silence window, so it
+    // is written far less often than a beat the handler sent (see livenessPersistMs).
+    const throttle = beat.liveness ? this.livenessPersistMs : this.heartbeatPersistThrottleMs;
+    if (last !== undefined && now - last.at < throttle && !upgradesToProgress) return;
     // Re-insert at the back so the map stays ordered by write time, then drop the expired front.
     this.heartbeatPersists.delete(id);
     this.heartbeatPersists.set(id, { at: now, hadProgress: beat.progress !== undefined });
@@ -2320,11 +2436,14 @@ export class WorkflowEngine {
         break;
       this.heartbeatPersists.delete(oldId);
     }
+    // A beat without progress replacing a queued one that carried some keeps it: the store keeps the
+    // stored progress on a progress-less write, so dropping the queued one here would lose it.
+    const queued = this.heartbeatWrites.get(id);
     this.heartbeatWrites.set(id, {
       runId: beat.runId,
       seq: beat.seq,
       at: new Date(beat.at ?? now),
-      progress: beat.progress,
+      progress: beat.progress !== undefined ? beat.progress : queued?.progress,
     });
     if (!this.heartbeatWriter) {
       this.heartbeatWriter = this.writeHeartbeats().finally(() => {
@@ -6202,6 +6321,7 @@ export class WorkflowEngine {
         group: cp.workerGroup ?? sanitizeQueueToken(cp.name),
         input: cp.input,
         attempt: reAttempt,
+        enqueuedAt: reEnqueuedAt,
       });
       redispatched += 1;
     }
@@ -10064,39 +10184,49 @@ export class WorkflowEngine {
     if (existing?.status === 'pending') {
       // Dispatched; normally we just keep waiting for the result to resume the run. But a LOST dispatch
       // (worker crashed with no result, or the transport dropped the job) would hang here forever — a
-      // reconcile re-drive replays straight back to this guard. Opt-in self-heal: once the step has been
-      // pending longer than `remoteRedispatchMs`, re-dispatch the same stepId (the idempotent step
-      // re-runs, its result resumes the run), bounded by `remoteRedispatchMax` so a never-settling step
-      // fails instead of looping. Unset (default) keeps the by-design "re-suspend, never re-dispatch".
-      if (this.remoteRedispatchMs == null) throw new WorkflowSuspended(undefined, [seq]);
-      // Stamp a redispatch deadline (clock-space, persisted) the first time we see this pending step,
-      // stable across replays and crashes — mirrors the failed-retry backoff below. The run's wakeAt
-      // becomes this deadline, so a reconcile re-drive lands exactly when it's due to re-dispatch.
-      if (existing.wakeAt == null) {
-        const wakeAt = this.clock() + this.remoteRedispatchMs;
-        // The result may have settled the row since it was read: then nothing was written, and the
-        // step is re-read from the store.
-        if (!(await this.savePendingCheckpoint({ ...existing, wakeAt }))) {
-          return this.callRemote(
-            runId,
-            seq,
-            step,
-            input,
-            queue,
-            transport,
-            undefined,
-            admission,
-            runNamespace,
-            parallelGroup,
-          );
+      // reconcile re-drive replays straight back to this guard. Two self-heals re-dispatch the same
+      // stepId (the idempotent step re-runs, its result resumes the run), bounded by
+      // `remoteRedispatchMax` so a never-settling step fails instead of looping:
+      //  - the evidence-gated lost-step recovery (the default, `lostStepRecoveryMs`): only a step silent
+      //    past its window AND that nobody runs (every live worker of the group sends liveness beats,
+      //    and the broker no longer holds the job). Anything short of that re-suspends, never
+      //    re-dispatches, so a slow-but-live worker is never double-run;
+      //  - the opt-in `remoteRedispatchMs` lease, which replaces it: silence past the lease alone.
+      let evidence: string | undefined;
+      if (this.remoteRedispatchMs == null) {
+        const verdict = await this.lostStepVerdict(existing, transport);
+        if (verdict.evidence === undefined) throw new WorkflowSuspended(verdict.wakeAt, [seq]);
+        evidence = verdict.evidence;
+      } else {
+        // Stamp a redispatch deadline (clock-space, persisted) the first time we see this pending step,
+        // stable across replays and crashes — mirrors the failed-retry backoff below. The run's wakeAt
+        // becomes this deadline, so a reconcile re-drive lands exactly when it's due to re-dispatch.
+        if (existing.wakeAt == null) {
+          const wakeAt = this.clock() + this.remoteRedispatchMs;
+          // The result may have settled the row since it was read: then nothing was written, and the
+          // step is re-read from the store.
+          if (!(await this.savePendingCheckpoint({ ...existing, wakeAt }))) {
+            return this.callRemote(
+              runId,
+              seq,
+              step,
+              input,
+              queue,
+              transport,
+              undefined,
+              admission,
+              runNamespace,
+              parallelGroup,
+            );
+          }
+          // Parked on the deadline, but no later than `reconcileMs`: the result's wake is the run's only
+          // other way forward, and a wake lost to a crash or a held lease would otherwise leave a
+          // finished step unnoticed until the deadline (an hour, say). An early wake re-parks here.
+          throw new WorkflowSuspended(this.stepLeaseWakeAt(wakeAt), [seq]);
         }
-        // Parked on the deadline, but no later than `reconcileMs`: the result's wake is the run's only
-        // other way forward, and a wake lost to a crash or a held lease would otherwise leave a
-        // finished step unnoticed until the deadline (an hour, say). An early wake re-parks here.
-        throw new WorkflowSuspended(this.stepLeaseWakeAt(wakeAt), [seq]);
-      }
-      if (this.clock() < existing.wakeAt) {
-        throw new WorkflowSuspended(this.stepLeaseWakeAt(existing.wakeAt), [seq]);
+        if (this.clock() < existing.wakeAt) {
+          throw new WorkflowSuspended(this.stepLeaseWakeAt(existing.wakeAt), [seq]);
+        }
       }
       // Past the deadline with no result — the dispatch is presumed lost. Re-dispatch (bounded by
       // `remoteRedispatchMax` so a step that never settles fails the run instead of looping forever).
@@ -10107,7 +10237,8 @@ export class WorkflowEngine {
         });
       }
       const reAttempt = existing.attempts + 1;
-      const nextDeadline = this.clock() + this.remoteRedispatchMs;
+      const nextDeadline =
+        this.remoteRedispatchMs == null ? undefined : this.clock() + this.remoteRedispatchMs;
       const reEnqueuedAt = new Date();
       const claimed = await this.savePendingCheckpoint({
         ...existing,
@@ -10116,11 +10247,14 @@ export class WorkflowEngine {
         enqueuedAt: reEnqueuedAt,
         startedAt: reEnqueuedAt,
         finishedAt: reEnqueuedAt,
+        // The new attempt's liveness starts over: the lost one's last beat and progress are not its.
+        lastHeartbeatAt: undefined,
+        heartbeatProgress: undefined,
         // Same observable marker the polyglot `call` path stamps (see redriveLostCall): the step's own
         // trail distinguishes a lost-dispatch re-drive from a failure retry.
         events: [
           ...(existing.events ?? []),
-          lostStepEvent(this.clock(), reAttempt, 'redispatched'),
+          lostStepEvent(this.clock(), reAttempt, 'redispatched', evidence),
         ],
       });
       if (!claimed) {
@@ -10147,9 +10281,17 @@ export class WorkflowEngine {
         priority: admission?.priority,
         attempt: reAttempt,
         transport,
+        // Keyed like every other dispatch, so a broker can tell this attempt's job apart (and the
+        // next recovery pass can look it up).
+        enqueuedAt: reEnqueuedAt,
         // A fan's steps are joined by its barrier, not a parked body: their results stay shared.
         replyHere: parallelGroup === undefined,
       });
+      if (evidence !== undefined) {
+        console.warn(
+          `[adonis-durable] recovered lost step "${step.name}" of run ${runId} (seq ${seq}): re-dispatched as attempt ${reAttempt} — ${evidence}`,
+        );
+      }
       this.emit({
         type: 'step.started',
         runId,
@@ -10158,7 +10300,12 @@ export class WorkflowEngine {
         kind: 'remote',
         redispatched: true,
       });
-      throw new WorkflowSuspended(this.stepLeaseWakeAt(nextDeadline), [seq]);
+      throw new WorkflowSuspended(
+        nextDeadline === undefined
+          ? this.recoveryWakeAt(reEnqueuedAt.getTime())
+          : this.stepLeaseWakeAt(nextDeadline),
+        [seq],
+      );
     }
 
     // Durable retry: a failed attempt re-dispatches up to `retries`, spacing attempts by `backoff` —
@@ -10489,11 +10636,120 @@ export class WorkflowEngine {
   }
 
   /**
+   * The clock time a pending step's silence is measured from: its last persisted heartbeat, or its
+   * (re-)dispatch when it has none since.
+   */
+  private lastSignOfLife(cp: StepCheckpoint): number {
+    return Math.max(cp.enqueuedAt.getTime(), cp.lastHeartbeatAt?.getTime() ?? 0);
+  }
+
+  /** Whether `cp` has been silent past the lost-step recovery window (no I/O: a turn's quick check). */
+  private silentPastRecoveryWindow(cp: StepCheckpoint): boolean {
+    const window = this.lostStepRecoveryMs;
+    if (window === undefined || cp.kind !== 'remote' || cp.status !== 'pending') return false;
+    // Wall time: `enqueuedAt` and `lastHeartbeatAt` are wall-clock stamps (a Date, a worker's `at`).
+    return Date.now() - this.lastSignOfLife(cp) >= window;
+  }
+
+  /**
+   * The wake a run parked on a pending step under the lost-step recovery takes: none while the
+   * `reconcileMs` re-drive replays it anyway (every 5 min by default, the pass the recovery rides
+   * on), else the moment the step's silence reaches the window, so the recovery still gets its look.
+   */
+  private recoveryWakeAt(lastSign: number): number | undefined {
+    const window = this.lostStepRecoveryMs;
+    if (window === undefined || this.reconcileMs !== undefined) return undefined;
+    return Math.max(lastSign + window, this.clock() + Math.ceil(window / 2));
+  }
+
+  /**
+   * The lost-step recovery's verdict on a `pending` remote step (see
+   * {@link WorkflowEngineDeps.lostStepRecoveryMs}): `evidence` (a log-ready sentence) when it is
+   * lost and is to be re-dispatched, else the wake to park the run on. Lost takes all of:
+   *  1. silence: no heartbeat (the worker's automatic liveness beats included) for the window;
+   *  2. this engine has been up past {@link LOST_STEP_BOOT_GRACE_MS} (a result waiting from an
+   *     outage is consumed first);
+   *  3. every live worker of the step's group sends liveness beats, or none is live: a worker that
+   *     does not (an older SDK, a Python worker) may be running a long step without a beat;
+   *  4. the broker no longer holds the job ({@link Transport.inspectDispatch} says `gone` on every
+   *     transport of the pool).
+   * A step silent past the window that misses 2–4 is logged once per attempt, with the reason, and
+   * left to `durable:runs --stale` / `onStalled`. Never throws: a failed read is "no evidence".
+   */
+  private async lostStepVerdict(
+    cp: StepCheckpoint,
+    transport: string | undefined,
+  ): Promise<{ evidence?: string; wakeAt?: number | undefined }> {
+    const window = this.lostStepRecoveryMs;
+    const lastSign = this.lastSignOfLife(cp);
+    const wakeAt = this.recoveryWakeAt(lastSign);
+    if (window === undefined || !this.silentPastRecoveryWindow(cp)) return { wakeAt };
+    const silentMs = Date.now() - lastSign;
+    const age = `no heartbeat for ${shortDuration(silentMs)} (window ${shortDuration(window)})`;
+    const skip = (reason: string): { wakeAt: number | undefined } => {
+      const key = `${cp.stepId}|${cp.attempts}`;
+      if (!this.lostStepSkipsLogged.has(key)) {
+        setBounded(this.lostStepSkipsLogged, key, true);
+        console.warn(
+          `[adonis-durable] step "${cp.name}" of run ${cp.runId} (seq ${cp.seq}, attempt ${cp.attempts}) is silent — ${age} — but is not re-dispatched: ${reason}. It shows in \`durable:runs --stale\`.`,
+        );
+      }
+      return { wakeAt };
+    };
+    const grace = Math.min(window, LOST_STEP_BOOT_GRACE_MS);
+    if (this.clock() - this.bootedAt < grace) return { wakeAt };
+    const token = cp.workerGroup ?? sanitizeQueueToken(cp.name);
+    let health: GroupHealth | undefined;
+    try {
+      health = await this.pool.groupHealth(token);
+    } catch {
+      health = undefined;
+    }
+    if (!health) return skip(`no transport reports the workers of group "${token}"`);
+    const beats = new Map<string, boolean>();
+    for (const worker of health.liveWorkers) {
+      const sends =
+        (worker.status as { stepLiveness?: unknown } | undefined)?.stepLiveness === true;
+      beats.set(worker.instanceId, (beats.get(worker.instanceId) ?? false) || sends);
+    }
+    const silentKind = [...beats].filter(([, sends]) => !sends).map(([id]) => id);
+    if (silentKind.length > 0) {
+      return skip(
+        `live worker(s) ${silentKind.slice(0, 3).join(', ')} of group "${token}" do not send liveness beats (an older SDK?), so the silence proves nothing`,
+      );
+    }
+    const presence = await this.pool.inspectDispatch(
+      {
+        runId: cp.runId,
+        seq: cp.seq,
+        stepId: cp.stepId ?? stepId(cp.runId, cp.seq),
+        name: cp.name,
+        group: token,
+        attempt: cp.attempts,
+        key: dispatchKey(cp.stepId ?? stepId(cp.runId, cp.seq), cp.attempts, cp.enqueuedAt),
+      },
+      transport,
+    );
+    if (presence.state === 'held') {
+      // Still queued or active: the broker (or its stalled-job handling) delivers it. Not logged —
+      // a step waiting behind a backlog is not a stranded one.
+      return { wakeAt };
+    }
+    if (presence.state === 'unknown') return skip(`the broker cannot tell (${presence.detail})`);
+    const fleet =
+      beats.size === 0
+        ? `no live worker on group "${token}"`
+        : `${beats.size} live worker(s) on group "${token}", all sending liveness beats`;
+    return { evidence: `${age}; ${fleet}; broker: ${presence.detail}` };
+  }
+
+  /**
    * Whether a `pending` step a turn just read only waits for its result: {@link callRemote} would
    * suspend on it without writing (no redispatch deadline to stamp, the one stamped not yet due).
    */
   private stepIsWaiting(cp: StepCheckpoint): boolean {
-    if (this.remoteRedispatchMs == null) return true;
+    // Silent past the lost-step recovery window: `callRemote` looks for the evidence it is lost.
+    if (this.remoteRedispatchMs == null) return !this.silentPastRecoveryWindow(cp);
     return cp.wakeAt != null && this.clock() < cp.wakeAt;
   }
 
@@ -10568,6 +10824,7 @@ export class WorkflowEngine {
     });
     const traceparent = this.traceparent?.();
     const context = this.context?.();
+    const liveness = this.livenessBeatMs;
     const dispatches: Promise<void>[] = [];
     try {
       for (let from = 0; from < checkpoints.length; from += STEP_FAN_SEND_ROUND) {
@@ -10586,6 +10843,7 @@ export class WorkflowEngine {
               context,
               priority: opts.admission?.priority,
               lazyPickupBeat: true,
+              ...(liveness !== undefined ? { livenessBeatMs: liveness } : {}),
               attempt: 1,
               [DISPATCH_KEY]: dispatchKey(cp.stepId as string, 1, enqueuedAt),
             }),
@@ -10647,6 +10905,9 @@ export class WorkflowEngine {
       ...(task.replyHere && this.repliesRouted && !this.draining
         ? { replyTo: this.instanceId }
         : {}),
+      // Every task sent here is durably suspended on (a `timeoutMs` step dispatches elsewhere), so it
+      // asks for liveness beats whenever a silence window judges it.
+      ...(this.livenessBeatMs !== undefined ? { livenessBeatMs: this.livenessBeatMs } : {}),
     };
     if (task.enqueuedAt)
       remote[DISPATCH_KEY] = dispatchKey(task.stepId, task.attempt, task.enqueuedAt);

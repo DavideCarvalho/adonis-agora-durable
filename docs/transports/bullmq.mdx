@@ -252,10 +252,12 @@ A handler's own error does not go through this path. The worker catches every ha
 
 **The bridge lives in the consumer, not in the queue.** A worker written in another SDK consumes the same queues, and only gets this behaviour if that SDK implements its own `failed` listener.
 
-Two gaps remain. The engine's opt-in `remoteRedispatchMs` self-heal covers both (see [Lost remote dispatch](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-run-suspends-and-nothing-auto-redrives-it)):
+Two gaps remain. The engine's lost-step recovery (on by default) covers both once the job is gone from Redis, and the opt-in `remoteRedispatchMs` covers them on silence alone (see [Lost remote dispatch](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery)):
 
 - If the **only** worker for a queue crashes and never restarts, no peer's stalled check runs, so nothing settles the checkpoint.
 - If the consuming SDK has no failure bridge, the job's final failure is never turned into a result.
+
+A third one is a job Redis loses outright: `maxmemory` with an eviction policy, a flush, a failover to a replica that had not caught up. The lost-step recovery handles it: the transport looks the step's job up in Redis by its deterministic id (`inspectDispatch`), and a job that is missing, or `completed`/`failed` with the step still pending, is the evidence it re-dispatches on, once the step has sent no heartbeat for `lostStepRecoveryMs` (workers beat automatically while a step runs). An `active` job is left to BullMQ's own stalled-job check. Run Redis with `maxmemory-policy noeviction` all the same: an eviction loses results and schedules too, not only jobs.
 
 `engine.redispatchPending(runId)` is the manual fix for a run that is already stuck.
 
