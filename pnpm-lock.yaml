@@ -187,7 +187,7 @@ importers:
     devDependencies:
       '@adonis-agora/telescope':
         specifier: 1.1.2
-        version: 1.1.2(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.10(ioredis@6.1.0(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.0(supports-color@10.2.2))
+        version: 1.1.2(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.10(ioredis@6.1.0(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.0(supports-color@10.2.2))
       '@arethetypeswrong/cli':
         specifier: 0.18.5
         version: 0.18.5
@@ -226,14 +226,14 @@ importers:
     dependencies:
       '@adonis-agora/filter':
         specifier: ^1.0.0
-        version: 1.0.1(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
+        version: 1.0.1(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
     devDependencies:
       '@adonis-agora/authkit-client':
         specifier: 1.0.0
-        version: 1.0.0(d77de8fb1a7647f6c3f7a9ad96e3c44e)
+        version: 1.0.0(f5729d34d9fa843a9ae382f5f9838e84)
       '@adonis-agora/diagnostics':
         specifier: 1.0.1
-        version: 1.0.1(0e5a84727cdd1fd64ef81efe857f771d)
+        version: 1.0.1(21a2b7a174c1965a695126febc0241e8)
       '@adonis-agora/durable-dashboard':
         specifier: workspace:*
         version: link:../dashboard
@@ -242,16 +242,16 @@ importers:
         version: 8.6.1(typescript@7.0.2)
       '@adonisjs/auth':
         specifier: 10.1.1
-        version: 10.1.1(e4aee92262b195865341646a55793747)
+        version: 10.1.1(4ca2f3c08f45e660d04240fdc6c3ae3f)
       '@adonisjs/core':
         specifier: 7.7.1
         version: 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
       '@adonisjs/lucid':
-        specifier: 22.5.0
-        version: 22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+        specifier: 22.5.1
+        version: 22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/queue':
         specifier: 0.7.0
-        version: 0.7.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
+        version: 0.7.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
       '@adonisjs/redis':
         specifier: 11.0.0
         version: 11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
@@ -694,8 +694,8 @@ packages:
       pino-pretty:
         optional: true
 
-  '@adonisjs/lucid@22.5.0':
-    resolution: {integrity: sha512-Lf8L4NihhK+VhIyKt/p/5U+W474ZC0DCzAkSullGeR+yP/41fuUOW51SJTlGYkBRQQ8Sc+YNkdD7hm0CXkz6Kg==}
+  '@adonisjs/lucid@22.5.1':
+    resolution: {integrity: sha512-0MLyD8cC3a85XPDKK9TLLnjMH4WLZ5yvXPnkbcrYbGslp0wFyUT8Eln0OFqtx2JyPdeJp8p8u1paUQ868UsZdQ==}
     engines: {node: '>=24.0.0'}
     peerDependencies:
       '@adonisjs/assembler': ^8.0.0-next.29 || ^8.0.0
@@ -4422,47 +4422,47 @@ packages:
 
 snapshots:
 
-  '@adonis-agora/authkit-client@1.0.0(d77de8fb1a7647f6c3f7a9ad96e3c44e)':
+  '@adonis-agora/authkit-client@1.0.0(f5729d34d9fa843a9ae382f5f9838e84)':
     dependencies:
       '@adonis-agora/authkit-core': 1.0.0
-      '@adonisjs/auth': 10.1.1(e4aee92262b195865341646a55793747)
+      '@adonisjs/auth': 10.1.1(4ca2f3c08f45e660d04240fdc6c3ae3f)
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
-      '@adonisjs/session': 8.4.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))
+      '@adonisjs/session': 8.4.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))
       jose: 6.2.18
     optionalDependencies:
-      '@adonisjs/lucid': 22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
 
   '@adonis-agora/authkit-core@1.0.0': {}
 
-  '@adonis-agora/diagnostics@1.0.1(0e5a84727cdd1fd64ef81efe857f771d)':
+  '@adonis-agora/diagnostics@1.0.1(21a2b7a174c1965a695126febc0241e8)':
     dependencies:
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
     optionalDependencies:
-      '@adonisjs/queue': 0.7.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
+      '@adonisjs/queue': 0.7.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
       '@opentelemetry/api': 1.10.0
       ioredis: 6.1.0(supports-color@10.2.2)
 
   '@adonis-agora/filter-client@1.0.0': {}
 
-  '@adonis-agora/filter@1.0.1(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))':
+  '@adonis-agora/filter@1.0.1(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))':
     dependencies:
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
     optionalDependencies:
-      '@adonisjs/lucid': 22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
 
-  '@adonis-agora/filter@1.0.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))':
+  '@adonis-agora/filter@1.0.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))':
     dependencies:
       '@adonisjs/core': 7.7.1(supports-color@10.2.2)(youch@4.1.1)
     optionalDependencies:
-      '@adonisjs/lucid': 22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/lucid': 22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
 
-  '@adonis-agora/telescope@1.1.2(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.10(ioredis@6.1.0(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.0(supports-color@10.2.2))':
+  '@adonis-agora/telescope@1.1.2(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.10(ioredis@6.1.0(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.0(supports-color@10.2.2))':
     dependencies:
-      '@adonis-agora/filter': 1.0.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
+      '@adonis-agora/filter': 1.0.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
       '@adonisjs/core': 7.7.1(supports-color@10.2.2)(youch@4.1.1)
     optionalDependencies:
-      '@adonisjs/lucid': 22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/lucid': 22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
       '@opentelemetry/api': 1.10.0
       bullmq: 6.7.10(ioredis@6.1.0(supports-color@10.2.2))(pg@8.23.1)
       cron-parser: 5.10.7
@@ -4530,15 +4530,15 @@ snapshots:
     transitivePeerDependencies:
       - babel-plugin-macros
 
-  '@adonisjs/auth@10.1.1(e4aee92262b195865341646a55793747)':
+  '@adonisjs/auth@10.1.1(4ca2f3c08f45e660d04240fdc6c3ae3f)':
     dependencies:
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
       '@adonisjs/presets': 3.0.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))
       basic-auth: 2.0.1
     optionalDependencies:
       '@adonisjs/assembler': 8.6.1(typescript@7.0.2)
-      '@adonisjs/lucid': 22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
-      '@adonisjs/session': 8.4.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))
+      '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/session': 8.4.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))
 
   '@adonisjs/bodyparser@11.1.0(@adonisjs/http-server@9.4.0(@adonisjs/application@9.1.1(@adonisjs/config@6.1.0)(@adonisjs/fold@11.1.1))(@adonisjs/events@10.2.0(@adonisjs/application@9.1.1(@adonisjs/config@6.1.0)(@adonisjs/fold@11.1.1))(@adonisjs/fold@11.1.1))(@adonisjs/fold@11.1.1)(@adonisjs/logger@7.1.1)(@boringnode/encryption@1.0.1)(youch@4.1.1))(supports-color@10.2.2)':
     dependencies:
@@ -4693,7 +4693,7 @@ snapshots:
       abstract-logging: 2.0.1
       pino: 10.4.0
 
-  '@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)':
+  '@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)':
     dependencies:
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
       '@adonisjs/presets': 3.0.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))
@@ -4726,7 +4726,7 @@ snapshots:
       - supports-color
       - tedious
 
-  '@adonisjs/lucid@22.5.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)':
+  '@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)':
     dependencies:
       '@adonisjs/core': 7.7.1(supports-color@10.2.2)(youch@4.1.1)
       '@adonisjs/presets': 3.0.0(@adonisjs/core@7.7.1(supports-color@10.2.2)(youch@4.1.1))
@@ -4770,13 +4770,13 @@ snapshots:
       '@adonisjs/core': 7.7.1(supports-color@10.2.2)(youch@4.1.1)
     optional: true
 
-  '@adonisjs/queue@0.7.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))':
+  '@adonisjs/queue@0.7.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))':
     dependencies:
       '@adonisjs/assembler': 8.6.1(typescript@7.0.2)
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
       '@boringnode/queue': 0.9.1(@opentelemetry/api@1.10.0)(ioredis@6.1.0(supports-color@10.2.2))(knex@3.3.0(better-sqlite3@13.2.0)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
     optionalDependencies:
-      '@adonisjs/lucid': 22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
     transitivePeerDependencies:
       - '@opentelemetry/api'
@@ -4799,14 +4799,14 @@ snapshots:
       '@poppinss/colors': 4.1.6
       string-width: 8.3.0
 
-  '@adonisjs/session@8.4.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))':
+  '@adonisjs/session@8.4.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))':
     dependencies:
       '@adonisjs/core': 7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
       '@poppinss/macroable': 1.1.2
       '@poppinss/utils': 7.1.2
     optionalDependencies:
       '@adonisjs/assembler': 8.6.1(typescript@7.0.2)
-      '@adonisjs/lucid': 22.5.0(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
+      '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.1(@adonisjs/assembler@8.6.1(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
 
   '@alloc/quick-lru@5.3.0': {}
