@@ -292,8 +292,8 @@ importers:
         specifier: 6.1.0
         version: 6.1.0(supports-color@10.2.2)
       jose:
-        specifier: 6.2.18
-        version: 6.2.18
+        specifier: 6.2.19
+        version: 6.2.19
       mysql2:
         specifier: 3.24.6
         version: 3.24.6(@types/node@26.6.11)
@@ -3196,6 +3196,9 @@ packages:
 
   jose@6.2.18:
     resolution: {integrity: sha512-doV4thUwgkrycJH4yLeqwTGIIZphHl+pk7CPReuMIhYhncmgzdko85MaCG4YQFTxqMFr1/oEH32tZuKKovcDEg==}
+
+  jose@6.2.19:
+    resolution: {integrity: sha512-NnThKzdK4dJTUQOBoMB0bF3Xmw4EtbFTo4xzeLaoBwcuOdBVDQcKB3/86DUTWjVMXkZOdaqZVo2OU6DllhS+9Q==}
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
@@ -6901,6 +6904,8 @@ snapshots:
   jju@1.4.0: {}
 
   jose@6.2.18: {}
+
+  jose@6.2.19: {}
 
   js-tokens@4.0.0: {}
 
