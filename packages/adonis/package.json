@@ -216,7 +216,7 @@
     "better-sqlite3": "13.2.0",
     "bullmq": "6.7.10",
     "cron-parser": "5.10.7",
-    "ioredis": "6.1.0",
+    "ioredis": "6.1.1",
     "jose": "6.2.19",
     "mysql2": "3.24.6",
     "pg": "8.23.1",
