@@ -218,7 +218,7 @@
     "cron-parser": "5.10.7",
     "ioredis": "6.1.0",
     "jose": "6.2.19",
-    "mysql2": "3.24.6",
+    "mysql2": "3.26.0",
     "pg": "8.23.1",
     "typescript": "7.0.2",
     "valibot": "1.5.0",
