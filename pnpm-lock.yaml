@@ -187,7 +187,7 @@ importers:
     devDependencies:
       '@adonis-agora/telescope':
         specifier: 1.1.2
-        version: 1.1.2(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.11(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.1(supports-color@10.2.2))
+        version: 1.1.2(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.12(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.1(supports-color@10.2.2))
       '@arethetypeswrong/cli':
         specifier: 0.18.5
         version: 0.18.5
@@ -283,8 +283,8 @@ importers:
         specifier: 13.2.0
         version: 13.2.0
       bullmq:
-        specifier: 6.7.11
-        version: 6.7.11(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1)
+        specifier: 6.7.12
+        version: 6.7.12(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1)
       cron-parser:
         specifier: 5.10.7
         version: 5.10.7
@@ -2418,8 +2418,8 @@ packages:
     resolution: {integrity: sha512-nEh+kZOPY1w+gcCMobZ6ETUp9WfibndnosbpwB1iJk/8Gt5ZF2bhS6+B6bPYz424KtwsR6Rflc3tCz1/ghX2dQ==}
     engines: {node: '>=4.0'}
 
-  bullmq@6.7.11:
-    resolution: {integrity: sha512-gT4F1v8tfPMICPPNB+lUSjtQWQXkW+RzpgyH84ikI25TWGBg7r9siI0iTiP1BGEc3z8grL0TbF2I3KvyDyeQRg==}
+  bullmq@6.7.12:
+    resolution: {integrity: sha512-BX/l7E8qRIT1XEhi6rPBdK5o8Es1UsuDi3mFCJBOaPXg1YYmGg19gthPn1U0dI0D/NUv6npVxSk9kEosrFmM6A==}
     engines: {node: '>=14.18.0'}
     peerDependencies:
       bullmq-otel: '>=2.0.0'
@@ -2549,10 +2549,6 @@ packages:
 
   cookie-es@3.1.1:
     resolution: {integrity: sha512-UaXxwISYJPTr9hwQxMFYZ7kNhSXboMXP+Z3TRX6f1/NyaGPfuNUZOWP1pUEb75B2HjfklIYLVRfWiFZJyC6Npg==}
-
-  cron-parser@5.10.6:
-    resolution: {integrity: sha512-kpoxgQyveO1l29nw+FWdvmotyV7eOSzGHQpxiXOEZIDOjqO1iR6kfgJ0PVHTuV26uBemKq3ppzma7dHFAG7viw==}
-    engines: {node: '>=18'}
 
   cron-parser@5.10.7:
     resolution: {integrity: sha512-ST6Y7vq40qyah/5sGTKpj2DpABiRL9khy8xC+amICUXbwAWXzzzWs11wxyV/hG+SVQHMLyUKRxBZpqElsJo8+Q==}
@@ -4460,14 +4456,14 @@ snapshots:
     optionalDependencies:
       '@adonisjs/lucid': 22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
 
-  '@adonis-agora/telescope@1.1.2(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.11(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.1(supports-color@10.2.2))':
+  '@adonis-agora/telescope@1.1.2(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(bullmq@6.7.12(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1))(cron-parser@5.10.7)(ioredis@6.1.1(supports-color@10.2.2))':
     dependencies:
       '@adonis-agora/filter': 1.0.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2))
       '@adonisjs/core': 7.7.2(supports-color@10.2.2)(youch@4.1.1)
     optionalDependencies:
       '@adonisjs/lucid': 22.5.1(@adonisjs/core@7.7.2(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.11))(pg@8.23.1)(supports-color@10.2.2)
       '@opentelemetry/api': 1.10.0
-      bullmq: 6.7.11(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1)
+      bullmq: 6.7.12(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1)
       cron-parser: 5.10.7
       ioredis: 6.1.1(supports-color@10.2.2)
 
@@ -6194,9 +6190,9 @@ snapshots:
     dependencies:
       '@types/node': 26.6.11
 
-  bullmq@6.7.11(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1):
+  bullmq@6.7.12(ioredis@6.1.1(supports-color@10.2.2))(pg@8.23.1):
     dependencies:
-      cron-parser: 5.10.6
+      cron-parser: 5.10.7
       msgpackr: 2.1.4
       node-abort-controller: 3.1.1
       semver: 7.8.6
@@ -6311,10 +6307,6 @@ snapshots:
   content-type@2.1.0: {}
 
   cookie-es@3.1.1: {}
-
-  cron-parser@5.10.6:
-    dependencies:
-      luxon: 3.7.2
 
   cron-parser@5.10.7:
     dependencies:
