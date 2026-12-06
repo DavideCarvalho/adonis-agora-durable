@@ -28,7 +28,7 @@
   "devDependencies": {
     "@adonis-agora/telescope": "1.1.2",
     "@arethetypeswrong/cli": "0.18.5",
-    "@biomejs/biome": "2.6.9",
+    "@biomejs/biome": "2.6.10",
     "@changesets/changelog-github": "1.0.1",
     "@changesets/cli": "3.1.0",
     "@swc/core": "1.16.22",
