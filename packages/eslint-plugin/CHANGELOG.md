@@ -1,5 +1,11 @@
 # @adonis-agora/durable-eslint-plugin
 
+## 1.0.3
+
+### Patch Changes
+
+- [#712](https://github.com/DavideCarvalho/adonis-agora-durable/pull/712) [`3a6edcf`](https://github.com/DavideCarvalho/adonis-agora-durable/commit/3a6edcf9ca138758932eb22d2c6bb50e2aef7146) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.0.2
 
 ### Patch Changes
