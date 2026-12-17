@@ -444,6 +444,17 @@ export interface BufferedSignalRow {
   payload: unknown;
 }
 
+/** What {@link StateStore.suspendRunReleasingLease} did. */
+export interface SuspendRelease {
+  /** Whether the status guard matched and `patch` was written. */
+  applied: boolean;
+  /** As {@link StateStore.releaseRunLockUnlessWakeRequested} resolves: `false` only while `owner`
+   *  still holds the lease because a wake asked for another turn. `false` when not `applied`. */
+  released: boolean;
+  /** The `waitSeqs` whose checkpoint is `completed` or `failed`. Empty when not `applied`. */
+  settledSeqs: number[];
+}
+
 export interface StateStore {
   /**
    * Provision the tables/collections this store needs, idempotently. Called on boot when the
@@ -785,6 +796,26 @@ export interface StateStore {
    * turn instead. Optional: without it the engine releases, then reads the run back.
    */
   releaseRunLockUnlessWakeRequested?(runId: string, owner: string): Promise<boolean>;
+
+  /**
+   * A suspending turn's last writes, in one round trip: {@link updateRunIf} with `patch` (a
+   * non-terminal patch that leaves the lease columns alone) and, when it applies, the release
+   * {@link releaseRunLockUnlessWakeRequested} would make of `owner`'s lease, decided on the row the
+   * same write locks; and which of `waitSeqs` (the positions the turn suspends on) are already
+   * `completed` or `failed`, read in the same statement. When the status guard does not match,
+   * nothing is written and the lease is left as it is (`applied: false`).
+   *
+   * Resolves `undefined` when the store cannot do it in one statement here (another dialect, a
+   * schema without {@link WorkflowRun.wakeRequestedAt}, a transaction): the caller then makes the
+   * separate calls. Optional: without it the engine always does.
+   */
+  suspendRunReleasingLease?(
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    owner: string,
+    waitSeqs: number[],
+  ): Promise<SuspendRelease | undefined>;
 
   /**
    * Extend a run's lease to `leaseUntilMs`, but ONLY if `owner` still holds it — so a live worker

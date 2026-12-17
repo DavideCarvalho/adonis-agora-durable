@@ -27,6 +27,7 @@ import type {
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  SuspendRelease,
   WorkflowRun,
 } from '../interfaces.js';
 import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES } from '../interfaces.js';
@@ -1214,6 +1215,40 @@ export class LucidStateStore implements StateStore {
     await q.update({ locked_by: null, locked_until: null });
   }
 
+  async suspendRunReleasingLease(
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    owner: string,
+    waitSeqs: number[],
+  ): Promise<SuspendRelease | undefined> {
+    const hot = this.hotFor(patch);
+    if (!hot || !(await this.hasWakeMarkerColumn())) return undefined;
+    const row = await this.releaseSlot(this.client(), runId, patch);
+    const keys = Object.keys(row);
+    if (keys.length === 0 || keys.includes('locked_by') || keys.includes('locked_until')) {
+      return undefined;
+    }
+    const rows = await hot.rows(this.sql.suspendReleasing(keys), [
+      ...keys.map((k) => row[k]),
+      owner,
+      owner,
+      runId,
+      expectedStatuses,
+      owner,
+      runId,
+      waitSeqs,
+    ]);
+    const [applied] = rows;
+    if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    const settled = (applied.settled ?? []) as Array<number | string>;
+    return {
+      applied: true,
+      released: applied.released === true,
+      settledSeqs: settled.map(Number),
+    };
+  }
+
   async releaseRunLockUnlessWakeRequested(runId: string, owner: string): Promise<boolean> {
     // One conditional UPDATE: a marker a refused wake set after the holder's last look keeps the
     // lease where it is, and the holder runs another turn.
@@ -2343,6 +2378,13 @@ interface HotStatements {
   /** `UPDATE` of one run's columns `keys`, with a status predicate when `conditional`. */
   updateRun(keys: string[], conditional: boolean): string;
   /**
+   * {@link updateRun} of a suspend (conditional) that also lets go of the lease unless a wake was
+   * requested, returning whether the lease is no longer the owner's and which of the wait seqs are
+   * settled (see `LucidStateStore.suspendRunReleasingLease`). Bindings: the `keys` values, the owner
+   * twice, the run id, the statuses, the owner, the run id, the wait seqs.
+   */
+  suspendReleasing(keys: string[]): string;
+  /**
    * {@link updateRun} for a terminal settle; with `unmarked`, it also only matches a row whose tags
    * carry no singleton marker (see `LucidStateStore.settleTerminallyHot`).
    */
@@ -2445,6 +2487,23 @@ function hotStatements(schema: string | undefined): HotStatements {
         const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
         const where = conditional ? `"id" = ? and "status" = any(?)` : `"id" = ?`;
         return `update ${RUNS_T} set ${set} where ${where}`;
+      }),
+    suspendReleasing: (keys) =>
+      shapedSql(`suspend-releasing:${keys.join(',')}`, () => {
+        const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
+        // SET reads the row's previous values: the lease goes only when it is the owner's and no wake
+        // asked for another turn, as `releaseUnlessWake` decides. RETURNING reads the new row, whose
+        // lease is still the owner's only when that wake kept it.
+        const mine = `"locked_by" = ? and "wake_requested_at" is null`;
+        return (
+          `update ${RUNS_T} set ${set}, ` +
+          `"locked_by" = case when ${mine} then null else "locked_by" end, ` +
+          `"locked_until" = case when ${mine} then null else "locked_until" end ` +
+          `where "id" = ? and "status" = any(?) ` +
+          `returning ("locked_by" is distinct from ?) as "released", ` +
+          `array(select "seq" from ${CHECKPOINTS_T} where "run_id" = ? and "seq" = any(?) ` +
+          `and "status" in ('completed', 'failed') order by "seq") as "settled"`
+        );
       }),
     settleRun: (keys, conditional, unmarked) =>
       shapedSql(`settle-run:${conditional}:${unmarked}:${keys.join(',')}`, () => {

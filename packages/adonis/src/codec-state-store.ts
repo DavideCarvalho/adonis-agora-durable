@@ -18,6 +18,7 @@ import type {
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  SuspendRelease,
   WorkflowRun,
 } from './interfaces.js';
 import { scanRunValueFacets } from './run-value-facets.js';
@@ -96,6 +97,14 @@ export class CodecStateStore implements StateStore {
   readonly saveCheckpointIfPending?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   /** Forwarded verbatim — a lease carries no payload. Bound only when the inner store has it. */
   readonly releaseRunLockUnlessWakeRequested?: (runId: string, owner: string) => Promise<boolean>;
+  /** Encodes the patch like {@link updateRunIf}. Bound only when the inner store has it. */
+  readonly suspendRunReleasingLease?: (
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    owner: string,
+    waitSeqs: number[],
+  ) => Promise<SuspendRelease | undefined>;
   /** Encodes each checkpoint like {@link saveCheckpoint}. Bound only when the inner store has it. */
   readonly saveCheckpointsIfPending?: (checkpoints: StepCheckpoint[]) => Promise<boolean[]>;
   /** Forwarded verbatim — a lease deadline carries no payload. Bound only when the inner store has
@@ -230,6 +239,18 @@ export class CodecStateStore implements StateStore {
     if (releaseUnlessWake) {
       this.releaseRunLockUnlessWakeRequested = (runId, owner) =>
         releaseUnlessWake.call(inner, runId, owner);
+    }
+    const suspendReleasing = inner.suspendRunReleasingLease;
+    if (suspendReleasing) {
+      this.suspendRunReleasingLease = (runId, expectedStatuses, patch, owner, waitSeqs) =>
+        suspendReleasing.call(
+          inner,
+          runId,
+          expectedStatuses,
+          this.encRunPatch(patch),
+          owner,
+          waitSeqs,
+        );
     }
     const saveIfPending = inner.saveCheckpointIfPending;
     if (saveIfPending) {
@@ -474,10 +495,13 @@ export class CodecStateStore implements StateStore {
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
   ): Promise<boolean> {
+    return this.inner.updateRunIf(runId, expectedStatuses, this.encRunPatch(patch));
+  }
+  private encRunPatch(patch: Partial<WorkflowRun>): Partial<WorkflowRun> {
     const next = { ...patch };
     if ('input' in patch) next.input = this.enc(patch.input);
     if ('output' in patch) next.output = this.enc(patch.output);
-    return this.inner.updateRunIf(runId, expectedStatuses, next);
+    return next;
   }
   async getRun(runId: string): Promise<WorkflowRun | null> {
     return this.decRun(await this.inner.getRun(runId));

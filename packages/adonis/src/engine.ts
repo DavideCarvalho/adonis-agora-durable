@@ -110,6 +110,7 @@ import type {
   StepResult,
   StepResultSettlement,
   StepSettlement,
+  SuspendRelease,
   TerminalRunStatus,
   Transport,
   UpdateResult,
@@ -1162,6 +1163,16 @@ interface RunGate {
   tail: Promise<RunResult>;
   /** The resume waiting for `tail`'s predecessor; later resumes coalesce into it until it starts. */
   queued?: { allowFailed: boolean; result: Promise<RunResult> } | undefined;
+}
+
+/**
+ * A turn's ask that its suspend let go of the lease in the same write (see
+ * `StateStore.suspendRunReleasingLease`): the positions it waits on, and what the write did, when it
+ * did it.
+ */
+interface SuspendReleaseAsk {
+  waitSeqs: number[];
+  done?: SuspendRelease;
 }
 
 /**
@@ -5336,6 +5347,24 @@ export class WorkflowEngine {
   }
 
   /**
+   * {@link recheckWaitSeqs} with the settled seqs already read (by the suspend's own write, see
+   * `suspendRunReleasingLease`): the first of `seqs` that is settled re-drives the run, unless this
+   * instance settled it (its resume queued behind the turn). Deferred and tracked the same way.
+   */
+  private redriveSettledWait(runId: string, seqs: number[], settledSeqs: number[]): void {
+    const settled = new Set(settledSeqs);
+    const seq = seqs.find((s) => settled.has(s));
+    if (seq === undefined) return;
+    this.trackEffect(
+      (async () => {
+        await new Promise((r) => setTimeout(r, 0));
+        if (this.settledHere.has(`${runId}:${seq}`)) return;
+        await this.resumeImplicit(runId).catch(() => undefined);
+      })(),
+    );
+  }
+
+  /**
    * {@link recheckWaitSeqs} for the step fans a suspended turn waits on: re-drive the run once a fan
    * has no step left `pending`. The last result of a fan may have opened the join barrier while this
    * turn held the lease, and its resume no-oped against it. A fan with a step still `pending` is left
@@ -7968,7 +7997,11 @@ export class WorkflowEngine {
    * never drift from its event or `notifyParent` call. Does NOT touch the run lock — each executor
    * keeps its own lease handling (the TS executor's `finally`, the remote path's caller).
    */
-  private async settleRun(run: WorkflowRun, outcome: RunOutcome): Promise<RunResult> {
+  private async settleRun(
+    run: WorkflowRun,
+    outcome: RunOutcome,
+    release?: SuspendReleaseAsk,
+  ): Promise<RunResult> {
     // Zombie fence: this turn's lease was lost mid-execution (renew returned false, or drain
     // released it on timeout) — another instance owns and is (re)executing the run. This outcome
     // was computed by a stale executor; report the store's current state instead of writing. The
@@ -8047,16 +8080,33 @@ export class WorkflowEngine {
     // suspend wrote (see takeContinuation), so no later settle, by any instance with any clock, may
     // write that same stamp again, even within the same millisecond.
     const stamp = new Date(Math.max(updatedAt.getTime(), run.updatedAt.getTime() + 1));
-    const applied = await this.store.updateRunIf(
-      run.id,
-      SETTLE_ELIGIBLE_STATUSES,
-      await this.withRunTrace(run, {
-        status: 'suspended',
-        wakeAt: this.reconcileWakeAt(outcome.wakeAt),
-        updatedAt: stamp,
-      }),
-    );
+    const patch = await this.withRunTrace(run, {
+      status: 'suspended',
+      wakeAt: this.reconcileWakeAt(outcome.wakeAt),
+      updatedAt: stamp,
+    });
+    // A turn's own suspend lets go of its lease and re-checks what it waits on in the same write when
+    // the store can (see `suspendRunReleasingLease`); `release.done` tells the turn it happened.
+    const combined =
+      release && this.store.suspendRunReleasingLease
+        ? await this.store.suspendRunReleasingLease(
+            run.id,
+            SETTLE_ELIGIBLE_STATUSES,
+            patch,
+            this.instanceId,
+            release.waitSeqs,
+          )
+        : undefined;
+    const applied = combined
+      ? combined.applied
+      : await this.store.updateRunIf(run.id, SETTLE_ELIGIBLE_STATUSES, patch);
     if (!applied) return this.echoCurrentStatus(run.id);
+    if (combined && release) {
+      release.done = combined;
+      // A lease given away on purpose: its renewals stop, and a failing one is not a takeover.
+      const lease = this.executionLeases.get(run.id);
+      if (lease && combined.released) lease.handedOff = true;
+    }
     run.updatedAt = stamp;
     if (this.turnContinuations.has(run.id)) this.suspendStamps.set(run.id, stamp.getTime());
     this.emit({
@@ -9238,8 +9288,9 @@ export class WorkflowEngine {
     run: WorkflowRun,
     outcome: RunOutcome,
     compensations: Compensation[],
+    release?: SuspendReleaseAsk,
   ): Promise<RunResult> {
-    const settled = await this.settleRun(run, outcome);
+    const settled = await this.settleRun(run, outcome, release);
     if (settled.status !== 'cancelling' || this.leaseLostRuns.has(run.id)) return settled;
     return this.compensateAndCancel(run, compensations);
   }
@@ -9366,6 +9417,9 @@ export class WorkflowEngine {
     let parkedTurn = false;
     let suspendedOnFan: FanJoin | undefined;
     let settledSuspended = false;
+    // Set when the suspend's own write already let go of the lease (`true`) or found a wake keeping
+    // it (`false`); undefined when the lease is still to be let go of the usual way.
+    let releasedWithSuspend: boolean | undefined;
     const ctx = warm
       ? undefined
       : createWorkflowCtx(
@@ -9507,10 +9561,12 @@ export class WorkflowEngine {
         if (this.takeCancelIntent(run.id)) {
           return await this.compensateAndCancel(run, compensations);
         }
+        const release: SuspendReleaseAsk = { waitSeqs: err.waitSeqs ?? [] };
         const settled = await this.settleOrUnwind(
           run,
           { kind: 'suspended', wakeAt: err.wakeAt },
           compensations,
+          release,
         );
         const stamp = this.suspendStamps.get(run.id);
         this.suspendStamps.delete(run.id);
@@ -9523,7 +9579,11 @@ export class WorkflowEngine {
         // all with reconcileMs: 0). Re-check the seqs this suspension waits on and re-drive if one
         // already settled.
         if (settled.status === 'suspended' && err.waitSeqs?.length) {
-          this.recheckWaitSeqs(run.id, err.waitSeqs, true);
+          if (release.done) {
+            this.redriveSettledWait(run.id, err.waitSeqs, release.done.settledSeqs);
+          } else {
+            this.recheckWaitSeqs(run.id, err.waitSeqs, true);
+          }
         }
         if (settled.status === 'suspended' && err.stepFans?.length) {
           this.recheckStepFans(run.id, err.stepFans);
@@ -9531,6 +9591,7 @@ export class WorkflowEngine {
         if (settled.status === 'suspended') {
           suspendedOnFan = err.fan;
           settledSuspended = true;
+          releasedWithSuspend = release.done?.released;
         }
         return settled;
       }
@@ -9579,7 +9640,11 @@ export class WorkflowEngine {
       }
       let released = true;
       try {
-        if (settledSuspended) released = await this.letGoOfSuspendedTurn(run.id);
+        if (settledSuspended && releasedWithSuspend === true) {
+          // Let go of already, in the suspend's write: only the reasons this turn served remain.
+          const served = this.turnServedWakes.get(run.id);
+          if (served && served.size > 0) this.trackEffect(this.dropWakeReasons(run.id, served));
+        } else if (settledSuspended) released = await this.letGoOfSuspendedTurn(run.id);
         else await this.store.releaseRunLock(run.id, this.instanceId);
       } catch (releaseErr) {
         console.warn(
