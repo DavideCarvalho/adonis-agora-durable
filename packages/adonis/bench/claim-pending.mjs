@@ -5,7 +5,7 @@
  *   pnpm exec tsc -p tsconfig.build.json
  *   node bench/claim-pending.mjs <processes=1>
  *
- * Env: DURABLE_PG_URL, BENCH_WF (1000), BENCH_POOL (per process, 10), BENCH_PREPARED=1 (the store
+ * Env: DURABLE_PG_URL, BENCH_WF (1000), BENCH_SQL_LOG=1 (statements by text), BENCH_POOL (per process, 10), BENCH_PREPARED=1 (the store
  * sends its hot statements as named prepared statements), BENCH_ROOT (another checkout's
  * `packages/adonis`, built, for an A/B). Not part of the suite.
  */
@@ -30,9 +30,16 @@ const POOL = Number(process.env.BENCH_POOL ?? 10);
 const SCHEMA = 'agoraclaim';
 
 let statements = 0;
+// BENCH_SQL_LOG=1: each poller prints its statements by text (most frequent first) when it stops.
+const sqlLog = process.env.BENCH_SQL_LOG === '1' ? new Map() : undefined;
 const origQuery = pg.Client.prototype.query;
 pg.Client.prototype.query = function (...args) {
   statements += 1;
+  if (sqlLog) {
+    const q = args[0];
+    const text = (typeof q === 'string' ? q : (q?.text ?? '?')).slice(0, 200);
+    sqlLog.set(text, (sqlLog.get(text) ?? 0) + 1);
+  }
   return origQuery.apply(this, args);
 };
 
@@ -58,6 +65,7 @@ if (process.argv[2] === '--poller') {
   process.on('message', async (m) => {
     if (m !== 'go') return;
     statements = 0;
+    sqlLog?.clear();
     for (;;) {
       const ran = await engine.runPending();
       if (ran.length === 0) {
@@ -66,6 +74,11 @@ if (process.argv[2] === '--poller') {
         );
         if (rows[0].n === 0) break;
         await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    if (sqlLog) {
+      for (const [text, n] of [...sqlLog].sort((a, b) => b[1] - a[1]).slice(0, 40)) {
+        console.log(String(n).padStart(6), text);
       }
     }
     process.send?.({ statements });

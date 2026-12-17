@@ -159,6 +159,14 @@ export interface CtxHost {
    */
   readonly replay?: Map<number, StepCheckpoint> | undefined;
   /**
+   * `true` when {@link replay} holds EVERY checkpoint the run had when this execution took its lease
+   * (the engine's turn snapshot, plus what the execution wrote since). Then a `localStep` position
+   * absent from it has no checkpoint: only the run's own execution writes a local step's position
+   * (a signal, a child or a step result lands at the position of the primitive waiting for it), and
+   * the lease keeps any other execution out. A fresh local step then skips its store read.
+   */
+  readonly replayComplete?: boolean | undefined;
+  /**
    * The sticky continuation this ctx's body runs in, if any (see `sticky-continuation.ts`): every
    * primitive reports to it when it starts and settles, and a primitive started while the body is
    * detached (between turns) is refused before it does anything.
@@ -300,7 +308,10 @@ export function createWorkflowCtx(
     options?: StepOptions,
   ): Promise<T> => {
     const current = pos.next();
-    const existing = await readCheckpoint(current);
+    // A complete snapshot answers for a local step's position, present or not (see `replayComplete`).
+    const existing = host.replayComplete
+      ? (replay?.get(current) ?? null)
+      : await readCheckpoint(current);
     if (existing && existing.name !== name) {
       throw new NonDeterminismError(runId, current, name, existing.name);
     }

@@ -9369,7 +9369,7 @@ export class WorkflowEngine {
     const ctx = warm
       ? undefined
       : createWorkflowCtx(
-          this.ctxHostFor(replay, run.namespace, cont),
+          this.ctxHostFor(replay, run.namespace, cont, true),
           run.id,
           compensations,
           run.workflow,
@@ -9865,10 +9865,12 @@ export class WorkflowEngine {
     replay?: Map<number, StepCheckpoint>,
     runNamespace?: string | undefined,
     sticky?: StickyContinuation,
+    replayComplete = false,
   ): CtxHost {
     return {
       store: this.store,
       replay,
+      replayComplete: replay !== undefined && replayComplete,
       sticky,
       clock: this.clock,
       stepSignal: this.drainAbort.signal,
