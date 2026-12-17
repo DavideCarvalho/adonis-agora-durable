@@ -686,6 +686,17 @@ export class LucidStateStore implements StateStore {
   }
 
   async saveCheckpoint(checkpoint: StepCheckpoint): Promise<void> {
+    // The hottest write (a local step writes its row twice): constant SQL on Postgres.
+    const hot = this.hot();
+    if (hot) {
+      const row = checkpointToRow(checkpoint) as unknown as Record<string, unknown>;
+      const keys = Object.keys(row);
+      await hot.run(
+        this.sql.upsertCheckpoint(keys),
+        keys.map((k) => row[k] ?? null),
+      );
+      return;
+    }
     await this.upsertCheckpoint(this.client(), checkpoint);
   }
 
@@ -2327,6 +2338,8 @@ interface HotStatements {
   insertRunIfAbsentClearingAttributes(keys: string[]): string;
   /** `INSERT` of a checkpoint that writes nothing when its position is taken. */
   insertCheckpointIfAbsent(keys: string[]): string;
+  /** `INSERT` of a checkpoint that overwrites the columns `keys` of the row at its position. */
+  upsertCheckpoint(keys: string[]): string;
   /** `UPDATE` of one run's columns `keys`, with a status predicate when `conditional`. */
   updateRun(keys: string[], conditional: boolean): string;
   /**
@@ -2412,6 +2425,15 @@ function hotStatements(schema: string | undefined): HotStatements {
           `"cleared" as (delete from ${ATTRIBUTES_T} where "run_id" in (select "id" from "inserted")) ` +
           `select "id" from "inserted"`,
       ),
+    upsertCheckpoint: (keys) =>
+      shapedSql(`upsert-checkpoint:${keys.join(',')}`, () => {
+        // As Knex's `.onConflict(['run_id', 'seq']).merge()`: every written column is overwritten.
+        const set = keys
+          .filter((k) => k !== 'run_id' && k !== 'seq')
+          .map((k) => `${quote(k)} = excluded.${quote(k)}`)
+          .join(', ');
+        return `${insertSql(CHECKPOINTS_T, keys)} on conflict ("run_id", "seq") do update set ${set}`;
+      }),
     insertCheckpointIfAbsent: (keys) =>
       shapedSql(
         `insert-if-absent:${keys.join(',')}`,

@@ -5,7 +5,8 @@
  *   pnpm exec tsc -p tsconfig.build.json
  *   node bench/claim-pending.mjs <processes=1>
  *
- * Env: DURABLE_PG_URL, BENCH_WF (1000), BENCH_SQL_LOG=1 (statements by text), BENCH_POOL (per process, 10), BENCH_PREPARED=1 (the store
+ * Env: DURABLE_PG_URL, BENCH_WF (1000), BENCH_SQL_LOG=1 (statements by text), BENCH_PROF=<dir>
+ * (each poller writes a V8 CPU profile), BENCH_POOL (per process, 10), BENCH_PREPARED=1 (the store
  * sends its hot statements as named prepared statements), BENCH_ROOT (another checkout's
  * `packages/adonis`, built, for an A/B). Not part of the suite.
  */
@@ -66,6 +67,7 @@ if (process.argv[2] === '--poller') {
     if (m !== 'go') return;
     statements = 0;
     sqlLog?.clear();
+    const c0 = process.cpuUsage();
     for (;;) {
       const ran = await engine.runPending();
       if (ran.length === 0) {
@@ -81,7 +83,8 @@ if (process.argv[2] === '--poller') {
         console.log(String(n).padStart(6), text);
       }
     }
-    process.send?.({ statements });
+    const u = process.cpuUsage(c0);
+    process.send?.({ statements, cpuMs: (u.user + u.system) / 1000 });
     await db.manager.closeAll();
     process.exit(0);
   });
@@ -98,7 +101,12 @@ if (process.argv[2] === '--poller') {
   const self = fileURLToPath(import.meta.url);
   const pollers = await Promise.all(
     Array.from({ length: processes }, async () => {
-      const child = fork(self, ['--poller'], { env: process.env });
+      // BENCH_PROF=<dir>: each poller writes a V8 CPU profile there when it exits.
+      const prof = process.env.BENCH_PROF;
+      const execArgv = prof
+        ? [...process.execArgv, '--cpu-prof', `--cpu-prof-dir=${prof}`]
+        : process.execArgv;
+      const child = fork(self, ['--poller'], { env: process.env, execArgv });
       await new Promise((res) => child.once('message', res));
       return child;
     }),
@@ -120,11 +128,13 @@ if (process.argv[2] === '--poller') {
   );
   if (rows[0].n !== WF) throw new Error(`${rows[0].n}/${WF} completed`);
   const sql = reports.reduce((a, r) => a + r.statements, 0);
+  const cpu = reports.reduce((a, r) => a + r.cpuMs, 0);
   console.log(
     `agora claim p${processes}`,
     JSON.stringify({
       wfPerSec: Number(((WF * 1000) / ms).toFixed(1)),
       sqlPerWf: Number((sql / WF).toFixed(1)),
+      cpuMsPerWf: Number((cpu / WF).toFixed(2)),
     }),
   );
   await admin.end();

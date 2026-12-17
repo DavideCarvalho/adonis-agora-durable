@@ -51,7 +51,50 @@ describe.skipIf(postgres.length === 0).each(postgres)('the Lucid store hot path 
       expect(seen.some((sql) => sql.includes('returning "id", "workflow"'))).toBe(true);
       // The hot statements name their columns: a prepared `*` breaks when a column is added.
       expect(seen.some((sql) => /select \*|returning \*/.test(sql))).toBe(false);
-      expect(seen.some((sql) => sql.startsWith('insert into "durable_workflow_runs"'))).toBe(true);
+      expect(seen.some((sql) => sql.includes('insert into "durable_workflow_runs"'))).toBe(true);
+    } finally {
+      await db.manager.closeAll();
+    }
+  });
+
+  it('saves a checkpoint as constant SQL that overwrites the row at its position', async () => {
+    const db = await b.makeStoreDb();
+    try {
+      const store = new LucidStateStore(db);
+      await store.ensureSchema();
+      await store.createRun(run());
+      const seen: string[] = [];
+      const knex = db.connection().getWriteClient();
+      const listen = (q: { sql: string }) => seen.push(q.sql);
+      knex.on('query', listen);
+      const base = {
+        runId: 'r1',
+        seq: 0,
+        name: 'charge',
+        kind: 'local' as const,
+        stepId: 'r1:0',
+        attempts: 1,
+        enqueuedAt: at,
+        startedAt: at,
+        finishedAt: at,
+      };
+      await store.saveCheckpoint({ ...base, status: 'running', input: { amount: 1 } });
+      await store.saveCheckpoint({
+        ...base,
+        status: 'completed',
+        output: { ok: true },
+        attempts: 2,
+      });
+      knex.off('query', listen);
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).toBe(seen[1]);
+      expect(seen[0]).toMatch(
+        /^insert into "durable_step_checkpoints" .* on conflict \("run_id", "seq"\) do update set /,
+      );
+      const [cp] = await store.listCheckpoints('r1');
+      expect(cp).toMatchObject({ status: 'completed', output: { ok: true }, attempts: 2 });
+      // Every column is overwritten, as the builder's merge did: the second save carried no input.
+      expect(cp?.input).toBeUndefined();
     } finally {
       await db.manager.closeAll();
     }
