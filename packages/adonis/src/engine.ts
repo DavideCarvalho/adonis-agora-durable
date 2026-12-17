@@ -357,11 +357,23 @@ export interface StalledRunInfo {
  * ({@link StateStore.tryAdmitSingleton}) and records them durably on the run, so concurrent
  * replicas can't over-admit and a later (or same-millisecond) start can't displace a holder.
  */
+/**
+ * A dynamic {@link SingletonConfig.limit}: how many runs sharing `key` may hold a slot now, from the
+ * key and the run's input.
+ */
+export type SingletonLimit = (key: string, input: unknown) => number | Promise<number>;
+
 export interface SingletonConfig {
   /** Derive the serialization key from the workflow input. */
   key: (input: unknown) => string;
-  /** Max concurrent runs sharing the key. Default 1 (a mutex). */
-  limit?: number;
+  /**
+   * Max concurrent runs sharing the key. Default 1 (a mutex). A function is a dynamic limit: it is
+   * resolved on every admission attempt (each gated run's retry, each start's back-pressure check,
+   * each release's wake), from the key and the run's input, so the queue drains faster or slower as
+   * whatever it measures changes (free machines in a pool, a tenant's plan) with no restart. It must
+   * answer a positive integer.
+   */
+  limit?: number | SingletonLimit;
   /**
    * Max GATED (waiting-for-admission) runs allowed to queue behind the `limit` in-flight ones. When
    * set, `start` rejects with {@link SingletonQueueFullError} once in-flight + gated reaches

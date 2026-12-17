@@ -192,6 +192,7 @@ export * from './schedules.js';
 export * from './search-attributes.js';
 export * from './search-attributes-schema.js';
 export * from './singleton-admission.js';
+export { resolveSingletonLimit } from './singleton-gate.js';
 export * from './standard-schema.js';
 export * from './step-discovery.js';
 export {
