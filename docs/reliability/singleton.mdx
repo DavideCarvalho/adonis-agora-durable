@@ -43,7 +43,7 @@ With the key derived from `storeId`, two `sync-inventory` runs for `storeId: 'A'
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `key` | required | `(input) => string` — derives the serialization key from the run's input. Runs whose `key(input)` returns the same string compete for the same slot(s); everything else is unaffected. |
-| `limit` | `1` | Max concurrent runs sharing the key. `1` is a true mutex; a higher number is a per-key concurrency cap. Must be a positive integer: a `0`, negative or fractional limit makes the admission check throw. |
+| `limit` | `1` | Max concurrent runs sharing the key. `1` is a true mutex; a higher number is a per-key concurrency cap. A function `(key, input) => number \| Promise<number>` is a [dynamic limit](#a-limit-that-changes), re-read on every admission attempt. Must be a positive integer: a `0`, negative or fractional limit makes the admission check throw. |
 | `maxQueueDepth` | unbounded | Caps the same-key *backlog* (see [below](#bounding-the-queue-maxqueuedepth-and-singletonqueuefullerror)). |
 
 The key is scoped to the workflow: admission only looks at runs of the **same workflow** sharing the key. (A [concurrency quota](/docs/durable/reliability/concurrency-quotas) key, by contrast, is shared across workflows.)
@@ -69,6 +69,46 @@ await engine.start('sync-inventory', { storeId: 'A' }, 'run-2')
 // C: different key → its own slot, runs immediately
 await engine.start('sync-inventory', { storeId: 'B' }, 'run-3')
 ```
+
+## A limit that changes
+
+Pass `limit` as a function and the gate asks it how many slots the key has every time it decides, so the queue follows something that changes, with no restart: the capacity of a pool of machines that scales, a tenant's plan, a provider's current quota.
+
+The function answers the key's **total** capacity, not what is left of it: the runs already holding a slot count against it. A pool of 3 hosts with 4 VMs each answers `12`, whether 0 or 12 runs hold a VM.
+
+```ts title="app/workflows/provision_sandbox_workflow.ts"
+import { BaseWorkflow } from '@adonis-agora/durable'
+import type { WorkflowCtx } from '@adonis-agora/durable'
+import pool from '#services/host_pool'
+
+export default class ProvisionSandboxWorkflow extends BaseWorkflow {
+  static workflow = {
+    name: 'provision-sandbox',
+    version: '1',
+    singleton: {
+      key: (input: unknown) => `pool:${(input as { poolId: string }).poolId}`,
+      // The pool's total VM capacity right now (hosts up × VMs per host), read on every admission.
+      limit: async (key: string) => Math.max(1, await pool.capacity(key)),
+      maxQueueDepth: 200,
+    },
+  }
+
+  async run(ctx: WorkflowCtx, input: { poolId: string }) {
+    const vm = await ctx.step('sandbox:acquire', input)
+    // …the run holds its slot until it finishes
+  }
+}
+```
+
+The function receives the key and the run's input. It is called:
+
+- on each admission attempt of a run, the first one and every retry of a waiter (about once a second per waiter), with that run's input;
+- on each `start` of a workflow with `maxQueueDepth`, to compute the cap `limit + maxQueueDepth`;
+- on each release, with the settled run's input, to decide how many waiters to wake. If it throws there, the release wakes one waiter and the rest claim on their retry timers.
+
+When the limit grows, waiters get in on their next retry, without any slot being freed. When it shrinks below the runs already holding a slot, nothing is taken from them: no new run is admitted until enough holders finish to bring the count under the new limit. Admission stays atomic and FIFO by `(createdAt, id)`, since the store receives the resolved number on each claim exactly as it would a fixed one.
+
+Keep the function cheap: waiters call it on every retry. Read a cached value or a counter rather than querying a remote API on each call. It must answer at least `1`; `0` throws, so a pool that can scale down to zero hosts still admits one run (the one whose arrival should make it scale up). If the function throws (or answers a bad value) during a run's admission, that pickup is abandoned and logged, the run is not failed, and the recovery pass picks it up again once its lease expires (`leaseMs`, 30 s by default). At `start`, with `maxQueueDepth`, the error rejects the `start`.
 
 ## Guarantees across instances
 
@@ -139,7 +179,7 @@ try {
 }
 ```
 
-The capacity check counts the `pending`/`running`/`suspended`/`blocked`/`cancelling` runs of the workflow sharing the key in one scan and compares against `(limit ?? 1) + maxQueueDepth`. Unlike the slot claim, that scan is an ordinary run read, so with `scopeReads` on it only counts the engine's own namespace. It runs *before* the run row is written, so a rejected start leaves no trace in the store. Once a slot frees (notify-on-release promotes the oldest waiter, which later settles), the backlog count drops below the cap and the next `start` is accepted again.
+The capacity check counts the `pending`/`running`/`suspended`/`blocked`/`cancelling` runs of the workflow sharing the key in one scan and compares against `limit + maxQueueDepth` (`limit` defaults to `1`; a dynamic limit is resolved for this start's key and input). Unlike the slot claim, that scan is an ordinary run read, so with `scopeReads` on it only counts the engine's own namespace. It runs *before* the run row is written, so a rejected start leaves no trace in the store. Once a slot frees (notify-on-release promotes the oldest waiter, which later settles), the backlog count drops below the cap and the next `start` is accepted again.
 
 The check applies wherever the workflow is started — `engine.start`, `Wf.dispatch` / `Wf.start`, child workflows (a rejected child start is delivered to the parent as a failed child), event triggers and schedules. An idempotent re-`start` of an existing `runId` returns that run before the check and is never rejected.
 

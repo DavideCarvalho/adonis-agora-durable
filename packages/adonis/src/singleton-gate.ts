@@ -8,12 +8,35 @@ import {
 } from './singleton-admission.js';
 
 const SINGLETON_RETRY_MS = 1000;
+/** What a singleton run's key tag starts with: `singleton:<key>`. */
+const SINGLETON_TAG_PREFIX = 'singleton:';
 /**
  * Max jitter (ms, each direction) added to {@link SINGLETON_RETRY_MS} so a queue of N gated runs
  * doesn't wake in lockstep and stampede the admission scan. Each retry picks an independent offset
  * in `[-SINGLETON_RETRY_JITTER_MS, +SINGLETON_RETRY_JITTER_MS]`.
  */
 const SINGLETON_RETRY_JITTER_MS = 250;
+
+/**
+ * The limit a singleton admits against now: the number it states, 1 when it states none, or what its
+ * dynamic limit answers for this key and input. A dynamic limit that answers anything but a positive
+ * integer throws, as the admission check does for a misconfigured number.
+ */
+export async function resolveSingletonLimit(
+  cfg: SingletonConfig,
+  key: string,
+  input: unknown,
+): Promise<number> {
+  if (cfg.limit === undefined) return 1;
+  if (typeof cfg.limit === 'number') return cfg.limit;
+  const limit = await cfg.limit(key, input);
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(
+      `singleton limit must be a positive integer; the dynamic limit for key "${key}" answered ${String(limit)}`,
+    );
+  }
+  return limit;
+}
 
 export interface SingletonGateDeps {
   store: Pick<
@@ -41,7 +64,7 @@ export class SingletonGate {
 
   /** The tag a singleton run carries, so the gate can find others sharing its key. */
   tag(cfg: SingletonConfig, input: unknown): string {
-    return `singleton:${cfg.key(input)}`;
+    return `${SINGLETON_TAG_PREFIX}${cfg.key(input)}`;
   }
 
   /** Next wake time for a gated run: the base retry delay jittered to avoid a wakeup stampede. */
@@ -60,7 +83,7 @@ export class SingletonGate {
    */
   async assertCapacity(workflow: string, cfg: SingletonConfig, input: unknown): Promise<void> {
     if (cfg.maxQueueDepth == null) return;
-    const cap = (cfg.limit ?? 1) + cfg.maxQueueDepth;
+    const cap = (await resolveSingletonLimit(cfg, cfg.key(input), input)) + cfg.maxQueueDepth;
     const query = { tag: this.tag(cfg, input), workflow, statuses: SINGLETON_ACTIVE_STATUSES };
     const store = this.deps.store;
     // A COUNT where the store has one, instead of loading every queued run (payloads included).
@@ -82,12 +105,14 @@ export class SingletonGate {
    */
   async admit(run: WorkflowRun, cfg: SingletonConfig): Promise<boolean> {
     const store = this.deps.store;
-    if (!store.tryAdmitSingleton) return this.admitByScan(run, cfg);
+    const key = cfg.key(run.input);
+    const limit = await resolveSingletonLimit(cfg, key, run.input);
+    if (!store.tryAdmitSingleton) return this.admitByScan(run, cfg, limit);
     const admitted = await store.tryAdmitSingleton(
       run.id,
-      this.tag(cfg, run.input),
+      `${SINGLETON_TAG_PREFIX}${key}`,
       run.workflow,
-      cfg.limit ?? 1,
+      limit,
       this.retryWakeAt(),
     );
     if (admitted && !run.tags?.includes(SINGLETON_ADMITTED_TAG)) {
@@ -107,7 +132,11 @@ export class SingletonGate {
    * displace a holder — hence the one-time warning. A denied run is parked on the retry timer here,
    * conditionally, so a concurrent cancel is not overwritten.
    */
-  private async admitByScan(run: WorkflowRun, cfg: SingletonConfig): Promise<boolean> {
+  private async admitByScan(
+    run: WorkflowRun,
+    cfg: SingletonConfig,
+    limit: number,
+  ): Promise<boolean> {
     this.warnNonAtomic();
     const inflight = (
       await this.deps.store.listRuns({
@@ -118,7 +147,7 @@ export class SingletonGate {
       })
     ).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const idx = inflight.findIndex((r) => r.id === run.id);
-    if (idx >= 0 && idx < (cfg.limit ?? 1)) return true;
+    if (idx >= 0 && idx < limit) return true;
     await this.deps.store.updateRunIf(run.id, SINGLETON_ACTIVE_STATUSES, {
       status: 'suspended',
       wakeAt: this.retryWakeAt(),
@@ -141,6 +170,27 @@ export class SingletonGate {
   }
 
   /**
+   * How many waiters a release wakes: the limit, resolved for the settled run's key from its input. A
+   * dynamic limit that throws here wakes one; each woken run re-checks admission itself, and the rest
+   * still wake on their retry timers.
+   */
+  private async wakeCount(
+    cfg: SingletonConfig,
+    tag: string,
+    settled: WorkflowRun,
+  ): Promise<number> {
+    try {
+      return await resolveSingletonLimit(
+        cfg,
+        tag.slice(SINGLETON_TAG_PREFIX.length),
+        settled.input,
+      );
+    } catch {
+      return 1;
+    }
+  }
+
+  /**
    * Notify-on-release: a singleton run settled (freeing a slot), so dispatch the oldest gated
    * (`suspended` + same tag) waiters now instead of waiting for their ~1s retry timer. Each re-checks
    * admission in the executor and runs only if it actually wins a slot, so FIFO/race-free guarantees
@@ -149,7 +199,7 @@ export class SingletonGate {
   async wakeNext(settled: WorkflowRun): Promise<void> {
     const cfg = this.deps.configFor(settled);
     if (!cfg) return;
-    const tag = settled.tags?.find((t) => t.startsWith('singleton:'));
+    const tag = settled.tags?.find((t) => t.startsWith(SINGLETON_TAG_PREFIX));
     if (!tag) return;
     const gated = (
       await this.deps.store.listRuns({ tag, workflow: settled.workflow, statuses: ['suspended'] })
@@ -157,7 +207,7 @@ export class SingletonGate {
       // A suspended HOLDER (sleeping, waiting on a signal) is not waiting for a slot — leave it be.
       .filter((r) => !r.tags?.includes(SINGLETON_ADMITTED_TAG))
       .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
-    for (const next of gated.slice(0, cfg.limit ?? 1)) {
+    for (const next of gated.slice(0, await this.wakeCount(cfg, tag, settled))) {
       // Make the run due NOW rather than clearing its retry timer. The dispatch below goes through
       // the configured runDispatcher, which may legitimately be a NO-OP (a poll-only deployment
       // where `durable:work` owns every pickup) — clearing `wakeAt` before a no-op dispatch left
