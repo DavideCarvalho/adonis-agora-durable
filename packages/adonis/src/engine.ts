@@ -1906,10 +1906,35 @@ export class WorkflowEngine {
     }
     await this.localRuns.submit(runId, async () => {
       try {
+        // Take the lease and read the run in one round trip when the store can (and no turn of the
+        // run is in flight or leased here): one statement instead of a read, a lock and a re-read.
+        const lockAndGet =
+          this.lockedForTurn.has(runId) || this.executionLeases.has(runId)
+            ? undefined
+            : this.store.tryLockRunAndGet;
+        if (lockAndGet) {
+          const nowMs = this.clock();
+          const locked = await lockAndGet.call(
+            this.store,
+            runId,
+            this.instanceId,
+            nowMs + this.leaseMs,
+            nowMs,
+          );
+          if (locked) {
+            await this.resumeLocked(locked, nowMs, handBack);
+            return;
+          }
+        }
         const current = await this.store.getRun(runId);
         if (!current || isTerminalRun(current.status)) return;
         if (this.draining) {
           await handBack(current);
+          return;
+        }
+        if (lockAndGet) {
+          // The lease is held elsewhere: a wake (not a start) may postdate the holder's snapshot.
+          if (current.status !== 'pending') this.trackEffect(this.requestWake(runId, undefined));
           return;
         }
         await this.leaseAndResume(runId, current.status !== 'pending');
@@ -1917,6 +1942,41 @@ export class WorkflowEngine {
         console.error(`[adonis-durable] could not run dispatched run ${runId}:`, error);
       }
     });
+  }
+
+  /**
+   * {@link leaseAndResume} for a run this instance just leased and read in the same statement: the
+   * turn re-enters that lease and starts from that read (see `claimedRuns`). A finished run, or one
+   * taken while this instance drains, gives the lease back instead; so does a turn that never starts.
+   */
+  private async resumeLocked(
+    run: WorkflowRun,
+    nowMs: number,
+    handBack: (run: WorkflowRun) => Promise<void>,
+  ): Promise<void> {
+    if (isTerminalRun(run.status) || this.draining) {
+      await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+      if (!isTerminalRun(run.status)) await handBack(run);
+      return;
+    }
+    this.lockedForTurn.add(run.id);
+    this.claimedRuns.set(run.id, run);
+    try {
+      await this.resumeImplicit(run.id);
+    } catch (err) {
+      if (err instanceof NamespaceMismatch) return;
+      if (err instanceof WorkflowNotRegistered) {
+        const settled = await this.settleUnregistered(run, nowMs);
+        if (settled !== undefined) return;
+      }
+      throw err;
+    } finally {
+      if (this.claimedRuns.get(run.id) === run) this.claimedRuns.delete(run.id);
+      // Still marked: the turn never started, so the lease taken above goes back.
+      if (this.lockedForTurn.delete(run.id)) {
+        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+      }
+    }
   }
 
   /**
