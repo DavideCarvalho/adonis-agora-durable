@@ -1,5 +1,18 @@
 # @adonis-agora/durable
 
+## 1.7.0
+
+### Minor Changes
+
+- [#716](https://github.com/DavideCarvalho/adonis-agora-durable/pull/716) [`8220e7f`](https://github.com/DavideCarvalho/adonis-agora-durable/commit/8220e7f8f841996d3cd895f18cca543249a89de6) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - `singleton.limit` accepts a function, `(key, input) => number | Promise<number>`, resolved on every admission attempt (each gated run's retry, each start's `maxQueueDepth` check, each release's wake). A singleton queue can then follow something that changes, like the free slots of a pool of machines or a tenant's plan, with no restart. The function must answer a non-negative integer. Stores are unchanged: `tryAdmitSingleton` receives the resolved number. `resolveSingletonLimit` is exported.
+
+- [#717](https://github.com/DavideCarvalho/adonis-agora-durable/pull/717) [`15679ba`](https://github.com/DavideCarvalho/adonis-agora-durable/commit/15679bac7596b13b2856353fe263039ff3eb1ef9) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Singleton queue controls and visibility:
+  
+  - `singleton.limit` may be `0` (static or answered by a dynamic limit): no new run is admitted until it grows, and holders keep their slots. A pool scaled down to zero machines can now say so. `singletonAdmissionTags` accepts `0`.
+  - `singleton.maxQueueDepth` accepts a function, `(key, input) => number | Promise<number>`, resolved on each start (`resolveSingletonQueueDepth` is exported).
+  - `engine.singletonQueue(workflow, key)` reports a key's holders, waiters, the oldest waiter with how long it has waited, and the limit.
+  - New engine event `singleton.admitted` (key in `name`, wait in `queueMs`) when a waiting run takes a slot, counted by `collectMetrics` (`durable_singleton_admitted_total`, `durable_singleton_wait_ms_sum`) and `attachDurableMetrics` (`singletonWaitMs`), and tagged `singleton:<key>` by the Telescope watcher.
+
 ## 1.6.1
 
 ### Patch Changes
