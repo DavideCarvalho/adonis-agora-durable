@@ -76,6 +76,7 @@ A channel is named `agora:durable:<type>`, one per `EngineEvent` type:
 | `run.unrouted` | A failed run had onError routes the engine could not apply (`reason` says why). |
 | `run.triggered` | A settled run's [lifecycle event](/docs/durable/authoring/lifecycle-events) started a subscriber (`name`, `triggeredRunId`). |
 | `run.trigger_failed` | A settled run's lifecycle event could not start a subscriber (`name`, `error`). |
+| `singleton.admitted` | A [singleton](/docs/durable/reliability/singleton) run took a slot for key `name` after waiting `queueMs`. |
 | `step.started` | A step's body begins (`redispatched: true` on a lost-dispatch re-drive). |
 | `step.completed` | A step settles successfully (`durationMs`, plus `queueMs` for remote). |
 | `step.failed` | A step attempt fails (each retry emits its own). |

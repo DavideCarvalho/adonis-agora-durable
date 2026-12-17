@@ -532,7 +532,8 @@ export interface EngineEvent {
     | 'run.routed'
     | 'run.unrouted'
     | 'run.triggered'
-    | 'run.trigger_failed';
+    | 'run.trigger_failed'
+    | 'singleton.admitted';
   runId: string;
   workflow?: string;
   namespace?: string;

@@ -1,4 +1,4 @@
-import type { SingletonConfig } from './engine.js';
+import type { SingletonConfig, SingletonLimit, SingletonQueueSnapshot } from './engine.js';
 import { SingletonQueueFullError } from './errors.js';
 import type { StateStore, WorkflowRun } from './interfaces.js';
 import {
@@ -17,10 +17,26 @@ const SINGLETON_TAG_PREFIX = 'singleton:';
  */
 const SINGLETON_RETRY_JITTER_MS = 250;
 
+/** Resolve a static or dynamic singleton number, checking it is a non-negative integer. */
+async function resolveSingletonNumber(
+  value: number | SingletonLimit,
+  field: 'limit' | 'maxQueueDepth',
+  key: string,
+  input: unknown,
+): Promise<number> {
+  const resolved = typeof value === 'number' ? value : await value(key, input);
+  if (!Number.isInteger(resolved) || resolved < 0) {
+    throw new Error(
+      `singleton ${field} must be a non-negative integer; for key "${key}" it answered ${String(resolved)}`,
+    );
+  }
+  return resolved;
+}
+
 /**
  * The limit a singleton admits against now: the number it states, 1 when it states none, or what its
- * dynamic limit answers for this key and input. A dynamic limit that answers anything but a positive
- * integer throws, as the admission check does for a misconfigured number.
+ * dynamic limit answers for this key and input. Anything but a non-negative integer throws. `0`
+ * admits no new run until it grows; holders keep their slots.
  */
 export async function resolveSingletonLimit(
   cfg: SingletonConfig,
@@ -28,14 +44,17 @@ export async function resolveSingletonLimit(
   input: unknown,
 ): Promise<number> {
   if (cfg.limit === undefined) return 1;
-  if (typeof cfg.limit === 'number') return cfg.limit;
-  const limit = await cfg.limit(key, input);
-  if (!Number.isInteger(limit) || limit < 1) {
-    throw new Error(
-      `singleton limit must be a positive integer; the dynamic limit for key "${key}" answered ${String(limit)}`,
-    );
-  }
-  return limit;
+  return resolveSingletonNumber(cfg.limit, 'limit', key, input);
+}
+
+/** The `maxQueueDepth` a start is checked against now, `undefined` when the queue is unbounded. */
+export async function resolveSingletonQueueDepth(
+  cfg: SingletonConfig,
+  key: string,
+  input: unknown,
+): Promise<number | undefined> {
+  if (cfg.maxQueueDepth == null) return undefined;
+  return resolveSingletonNumber(cfg.maxQueueDepth, 'maxQueueDepth', key, input);
 }
 
 export interface SingletonGateDeps {
@@ -48,6 +67,8 @@ export interface SingletonGateDeps {
   dispatch: (runId: string) => void;
   /** Resolve a settled run's singleton config from the engine's workflow registry. */
   configFor: (run: WorkflowRun) => SingletonConfig | undefined;
+  /** A run just took a slot (not a holder confirming its own): `waitedMs` since it was created. */
+  onAdmitted?: ((run: WorkflowRun, key: string, waitedMs: number) => void) | undefined;
 }
 
 /**
@@ -83,7 +104,9 @@ export class SingletonGate {
    */
   async assertCapacity(workflow: string, cfg: SingletonConfig, input: unknown): Promise<void> {
     if (cfg.maxQueueDepth == null) return;
-    const cap = (await resolveSingletonLimit(cfg, cfg.key(input), input)) + cfg.maxQueueDepth;
+    const key = cfg.key(input);
+    const depth = (await resolveSingletonQueueDepth(cfg, key, input)) as number;
+    const cap = (await resolveSingletonLimit(cfg, key, input)) + depth;
     const query = { tag: this.tag(cfg, input), workflow, statuses: SINGLETON_ACTIVE_STATUSES };
     const store = this.deps.store;
     // A COUNT where the store has one, instead of loading every queued run (payloads included).
@@ -91,7 +114,7 @@ export class SingletonGate {
       ? await store.countRuns(query)
       : (await store.listRuns(query)).length;
     if (queued >= cap) {
-      throw new SingletonQueueFullError(workflow, cfg.key(input), cfg.maxQueueDepth);
+      throw new SingletonQueueFullError(workflow, key, depth);
     }
   }
 
@@ -107,8 +130,23 @@ export class SingletonGate {
     const store = this.deps.store;
     const key = cfg.key(run.input);
     const limit = await resolveSingletonLimit(cfg, key, run.input);
-    if (!store.tryAdmitSingleton) return this.admitByScan(run, cfg, limit);
-    const admitted = await store.tryAdmitSingleton(
+    const wasHolder = run.tags?.includes(SINGLETON_ADMITTED_TAG) === true;
+    const admitted = store.tryAdmitSingleton
+      ? await this.claim(run, key, limit)
+      : await this.admitByScan(run, cfg, limit);
+    // The scan fallback marks no holder, so it reports no admission: it cannot tell a new one apart.
+    if (admitted && !wasHolder && run.tags?.includes(SINGLETON_ADMITTED_TAG)) {
+      // `createdAt` is wall-clock time (not the engine's injectable clock), so the wait is measured on it.
+      this.deps.onAdmitted?.(run, key, Math.max(0, Date.now() - run.createdAt.getTime()));
+    }
+    return admitted;
+  }
+
+  /** The atomic claim through the store's {@link StateStore.tryAdmitSingleton}. */
+  private async claim(run: WorkflowRun, key: string, limit: number): Promise<boolean> {
+    const admit = this.deps.store.tryAdmitSingleton as NonNullable<StateStore['tryAdmitSingleton']>;
+    const admitted = await admit.call(
+      this.deps.store,
       run.id,
       `${SINGLETON_TAG_PREFIX}${key}`,
       run.workflow,
@@ -167,6 +205,45 @@ export class SingletonGate {
         'singletonAdmissionDenialPatch helpers and the "Store support" section of the singleton docs) ' +
         'to make admission atomic.',
     );
+  }
+
+  /**
+   * The queue of `key` now: holders, waiters, the oldest waiter and the limit. One read of the key's
+   * active runs. A run created with `startAt` counts as a waiter from its creation.
+   */
+  async snapshot(
+    workflow: string,
+    cfg: SingletonConfig,
+    key: string,
+  ): Promise<SingletonQueueSnapshot> {
+    const active = (
+      await this.deps.store.listRuns({
+        tag: `${SINGLETON_TAG_PREFIX}${key}`,
+        workflow,
+        statuses: SINGLETON_ACTIVE_STATUSES,
+      })
+    ).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    const waiters = active.filter((r) => !r.tags?.includes(SINGLETON_ADMITTED_TAG));
+    const oldest = waiters[0];
+    const first = active[0];
+    let limit: number | undefined;
+    if (typeof cfg.limit !== 'function') limit = cfg.limit ?? 1;
+    else if (first)
+      limit = await resolveSingletonLimit(cfg, key, first.input).catch(() => undefined);
+    return {
+      workflow,
+      key,
+      limit,
+      holders: active.length - waiters.length,
+      waiting: waiters.length,
+      oldestWaiting: oldest
+        ? {
+            runId: oldest.id,
+            since: oldest.createdAt,
+            waitedMs: Math.max(0, Date.now() - oldest.createdAt.getTime()),
+          }
+        : undefined,
+    };
   }
 
   /**

@@ -18,6 +18,7 @@ export const DURABLE_DIAGNOSTIC_EVENTS = [
   'run.unrouted',
   'run.triggered',
   'run.trigger_failed',
+  'singleton.admitted',
 ] as const satisfies readonly EngineEventType[];
 
 // A new engine event type must be added above, or the watcher would leave it to the generic one.
@@ -115,6 +116,7 @@ export function durableEntryTags(event: BridgedEvent): string[] {
     if (event.triggeredRunId) tags.push(`run:${event.triggeredRunId}`);
   }
   if (type === 'run.trigger_failed') tags.push('trigger_failed', `subscriber:${event.name}`);
+  if (type === 'singleton.admitted') tags.push(`singleton:${event.name}`);
   if (type === 'run.started' && event.lifecycleSourceRunId) {
     tags.push('lifecycle', `source:${event.lifecycleSourceRunId}`);
     const traceId = traceIdOfTraceparent(event.sourceTraceparent);

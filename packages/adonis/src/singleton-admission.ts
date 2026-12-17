@@ -124,8 +124,8 @@ export function singletonAdmissionTags(
   workflow: string,
   limit: number,
 ): string[] | null {
-  if (!Number.isInteger(limit) || limit < 1) {
-    throw new Error('singleton limit must be a positive integer');
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new Error('singleton limit must be a non-negative integer');
   }
   const active = runs.filter(
     (run) =>

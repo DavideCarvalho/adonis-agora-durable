@@ -3048,7 +3048,11 @@ export type EngineEventType =
   // A settled run's lifecycle event could not start a subscriber: its `where` threw, or starting it
   // failed (e.g. its input was rejected). `runId` is the settled run, `name` the subscriber workflow
   // and `error` the cause. The event is not retried.
-  | 'run.trigger_failed';
+  | 'run.trigger_failed'
+  // A singleton run took a slot after waiting in its key's queue (a holder confirming its own slot
+  // emits nothing). `name` is the singleton key and `queueMs` how long the run waited since it was
+  // created.
+  | 'singleton.admitted';
 
 /**
  * A lifecycle event emitted by the engine. The observability surfaces (dashboard, OTel, the
@@ -3070,7 +3074,8 @@ export interface EngineEvent {
   error?: StepError | undefined;
   /** Wall-clock duration of the unit that just finished (step or run), when known. */
   durationMs?: number | undefined;
-  /** For a remote step: how long it waited in the queue before a worker picked it up. */
+  /** For a remote step: how long it waited in the queue before a worker picked it up. On a
+   *  `singleton.admitted`: how long the run waited for its slot. */
   queueMs?: number | undefined;
   /** The live step event carried by a `step.progress` (the single log line / sub-process outcome a
    *  running step just emitted). Absent on lifecycle events. */
