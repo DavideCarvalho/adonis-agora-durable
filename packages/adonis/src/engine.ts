@@ -2200,6 +2200,8 @@ export class WorkflowEngine {
    * The queue of one singleton key now: how many runs hold a slot, how many wait for one, the oldest
    * waiter and how long it has waited, and the limit. Throws when `workflow` is not a registered
    * singleton. One read of the key's active runs; with `scopeReads` on, only this engine's namespace.
+   * Holders are the runs carrying the admission tag, which only a store with `tryAdmitSingleton`
+   * writes: on a scan-fallback store every active run is reported as waiting.
    */
   async singletonQueue(workflow: WorkflowRef, key: string): Promise<SingletonQueueSnapshot> {
     const name = workflowName(workflow);
