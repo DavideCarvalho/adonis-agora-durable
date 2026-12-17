@@ -199,7 +199,7 @@ import {
   sealerProtection,
   storeProtectionOf,
 } from './protection.js';
-import { breakpointToken, type StepHandler, stepId } from './protocol.js';
+import { breakpointToken, PICKUP_BEAT_GRACE_MS, type StepHandler, stepId } from './protocol.js';
 import type { QueueConfig } from './queue.js';
 import { markRemoteEvent } from './remote-event.js';
 import { RemoteWorkflowExecutor } from './remote-workflow-executor.js';
@@ -735,6 +735,12 @@ const LEASE_RECHECK_SLACK_MS = 100;
  * turn; the calls already in flight are not re-dispatched (their pending checkpoints dedupe them).
  */
 const REMOTE_TURN_REDRIVE_MS = 1_000;
+
+/**
+ * The shortest step silence window under which a single dispatched step still asks for a lazy pickup
+ * beat (see `WorkflowEngine.lazyPickupBeat`): ten times the beat's grace period.
+ */
+const LAZY_PICKUP_MIN_WINDOW_MS = 10 * PICKUP_BEAT_GRACE_MS;
 
 /** Default {@link WorkflowEngineDeps.lostStepRecoveryMs}: 10 minutes of silence. */
 export const DEFAULT_LOST_STEP_RECOVERY_MS = 600_000;
@@ -2544,6 +2550,16 @@ export class WorkflowEngine {
    */
   private get stepSilenceWindowMs(): number | undefined {
     return this.remoteRedispatchMs ?? this.lostStepRecoveryMs;
+  }
+
+  /**
+   * Whether a durably-suspended step is dispatched with {@link RemoteTask.lazyPickupBeat}: when no
+   * silence window judges it, or one long enough that a pickup beat sent after the grace period
+   * cannot make the difference ({@link LAZY_PICKUP_MIN_WINDOW_MS}).
+   */
+  private get lazyPickupBeat(): boolean {
+    const window = this.stepSilenceWindowMs;
+    return window === undefined || window >= LAZY_PICKUP_MIN_WINDOW_MS;
   }
 
   /** The {@link RemoteTask.livenessBeatMs} a durably-suspended step is dispatched with, if any. */
@@ -11432,6 +11448,11 @@ export class WorkflowEngine {
       // Every task sent here is durably suspended on (a `timeoutMs` step dispatches elsewhere), so it
       // asks for liveness beats whenever a silence window judges it.
       ...(this.livenessBeatMs !== undefined ? { livenessBeatMs: this.livenessBeatMs } : {}),
+      // Nothing here waits on a pickup beat (no `timeoutMs` window to hand over), so, as for a fan
+      // step, it is sent once the step has run a second, not for one that settles sooner: one Redis
+      // publish (or heartbeat row) less per step, to every engine. Not under a silence window short
+      // enough for that second to matter.
+      ...(this.lazyPickupBeat ? { lazyPickupBeat: true } : {}),
     };
     if (task.enqueuedAt)
       remote[DISPATCH_KEY] = dispatchKey(task.stepId, task.attempt, task.enqueuedAt);
