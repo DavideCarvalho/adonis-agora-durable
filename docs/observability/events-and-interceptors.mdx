@@ -58,6 +58,7 @@ engine.subscribe((event) => {
 | `run.unrouted` | `workflow`, `namespace`, `error`, `reason` | a failed run had onError routes the engine could not apply (its live workers announce different route sets), so it failed instead |
 | `run.triggered` | `workflow`, `namespace`, `name`, `triggeredRunId?` | a settled run's [lifecycle event](/docs/durable/authoring/lifecycle-events) started subscriber `name` as run `triggeredRunId` (absent when the subscriber batches its events) |
 | `run.trigger_failed` | `workflow`, `namespace`, `name`, `error` | a settled run's lifecycle event could not start subscriber `name`: its `where` threw or its start failed. Not retried |
+| `singleton.admitted` | `workflow`, `namespace`, `name`, `queueMs` | a [singleton](/docs/durable/reliability/singleton) run took a slot for key `name` after waiting `queueMs` since it was created. A holder resuming on its own slot emits nothing |
 | `step.started` | `seq`, `name`, `kind`, `redispatched?` | a step's body begins; `redispatched: true` marks a lost-dispatch re-drive of a remote step, not a first attempt or a failure retry |
 | `step.completed` | `seq`, `name`, `kind`, `output`, `durationMs`, `queueMs` (remote) | a step settles successfully |
 | `step.failed` | `seq`, `name`, `kind`, `error`, `durationMs`, `queueMs` (remote) | a step attempt fails (each retry emits its own) |

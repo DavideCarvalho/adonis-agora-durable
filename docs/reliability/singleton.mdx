@@ -43,8 +43,8 @@ With the key derived from `storeId`, two `sync-inventory` runs for `storeId: 'A'
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `key` | required | `(input) => string` — derives the serialization key from the run's input. Runs whose `key(input)` returns the same string compete for the same slot(s); everything else is unaffected. |
-| `limit` | `1` | Max concurrent runs sharing the key. `1` is a true mutex; a higher number is a per-key concurrency cap. A function `(key, input) => number \| Promise<number>` is a [dynamic limit](#a-limit-that-changes), re-read on every admission attempt. Must be a positive integer: a `0`, negative or fractional limit makes the admission check throw. |
-| `maxQueueDepth` | unbounded | Caps the same-key *backlog* (see [below](#bounding-the-queue-maxqueuedepth-and-singletonqueuefullerror)). |
+| `limit` | `1` | Max concurrent runs sharing the key. `1` is a true mutex; a higher number is a per-key concurrency cap. A function `(key, input) => number \| Promise<number>` is a [dynamic limit](#a-limit-that-changes), re-read on every admission attempt. Must be a non-negative integer: `0` admits no new run until it grows (holders keep their slots), and a negative or fractional limit makes the admission check throw. |
+| `maxQueueDepth` | unbounded | Caps the same-key *backlog* (see [below](#bounding-the-queue-maxqueuedepth-and-singletonqueuefullerror)). Without it, every start is accepted and waits its turn. A function `(key, input) => number` is resolved on each start. |
 
 The key is scoped to the workflow: admission only looks at runs of the **same workflow** sharing the key. (A [concurrency quota](/docs/durable/reliability/concurrency-quotas) key, by contrast, is shared across workflows.)
 
@@ -88,7 +88,7 @@ export default class ProvisionSandboxWorkflow extends BaseWorkflow {
     singleton: {
       key: (input: unknown) => `pool:${(input as { poolId: string }).poolId}`,
       // The pool's total VM capacity right now (hosts up × VMs per host), read on every admission.
-      limit: async (key: string) => Math.max(1, await pool.capacity(key)),
+      limit: async (key: string) => pool.capacity(key),
       maxQueueDepth: 200,
     },
   }
@@ -108,7 +108,7 @@ The function receives the key and the run's input. It is called:
 
 When the limit grows, waiters get in on their next retry, without any slot being freed. When it shrinks below the runs already holding a slot, nothing is taken from them: no new run is admitted until enough holders finish to bring the count under the new limit. Admission stays atomic and FIFO by `(createdAt, id)`, since the store receives the resolved number on each claim exactly as it would a fixed one.
 
-Keep the function cheap: waiters call it on every retry. Read a cached value or a counter rather than querying a remote API on each call. It must answer at least `1`; `0` throws, so a pool that can scale down to zero hosts still admits one run (the one whose arrival should make it scale up). If the function throws (or answers a bad value) during a run's admission, that pickup is abandoned and logged, the run is not failed, and the recovery pass picks it up again once its lease expires (`leaseMs`, 30 s by default). At `start`, with `maxQueueDepth`, the error rejects the `start`.
+Keep the function cheap: waiters call it on every retry. Read a cached value or a counter rather than querying a remote API on each call. It must answer a non-negative integer. `0` is a closed gate: no new run is admitted, runs already holding a slot keep it, and waiters keep retrying until the function answers more (a pool scaled down to zero hosts). If the function throws (or answers a bad value) during a run's admission, that pickup is abandoned and logged, the run is not failed, and the recovery pass picks it up again once its lease expires (`leaseMs`, 30 s by default). At `start`, with `maxQueueDepth`, the error rejects the `start`.
 
 ## Guarantees across instances
 
@@ -183,11 +183,44 @@ The capacity check counts the `pending`/`running`/`suspended`/`blocked`/`cancell
 
 The check applies wherever the workflow is started — `engine.start`, `Wf.dispatch` / `Wf.start`, child workflows (a rejected child start is delivered to the parent as a failed child), event triggers and schedules. An idempotent re-`start` of an existing `runId` returns that run before the check and is never rejected.
 
+`maxQueueDepth` also takes a function, `(key, input) => number | Promise<number>`, resolved on each start from its key and input, so the cap can differ per key or follow a plan:
+
+```ts
+singleton: {
+  key: (input: unknown) => `tenant:${(input as { tenantId: string }).tenantId}`,
+  maxQueueDepth: async (key: string) => (await plans.forKey(key)).maxQueued,
+}
+```
+
+It must answer a non-negative integer; anything else rejects the `start`.
+
+## Watching the queue
+
+`engine.singletonQueue(workflow, key)` reads one key's queue now:
+
+```ts
+import engine from '@adonis-agora/durable/services/main'
+
+const queue = await engine.singletonQueue(ProvisionSandboxWorkflow, 'pool:gpu')
+// {
+//   workflow: 'provision-sandbox',
+//   key: 'pool:gpu',
+//   limit: 12,                 // a dynamic limit is resolved with the key's oldest active run
+//   holders: 12,               // runs holding a slot
+//   waiting: 30,               // runs waiting for one, pending ones included
+//   oldestWaiting: { runId: '…', since: Date, waitedMs: 95_000 },
+// }
+```
+
+It is one read of the key's active runs. `oldestWaiting.waitedMs` counts from the run's creation, so a run started with `startAt` includes its delay. With `scopeReads` on, only the engine's own namespace is counted.
+
+Each time a waiting run takes a slot, the engine emits a `singleton.admitted` event with the key as `name` and the wait as `queueMs` (a holder resuming after a sleep or a signal emits nothing). The [metrics collectors](/docs/durable/observability/metrics) turn it into `durable_singleton_admitted_total{workflow}` and `durable_singleton_wait_ms_sum{workflow}` (`collectMetrics`) and a `singletonWaitMs` percentile summary (`attachDurableMetrics`), and the Telescope watcher tags the entry `singleton:<key>`.
+
 ## Limits
 
 The guarantee above has edges. Plan around these:
 
-- **"At most `limit`" holds only on a store with `tryAdmitSingleton`.** The Lucid and in-memory stores have it. A custom store without it falls back to the scan described under [Store support](#store-support), and replicas can then briefly run more than `limit` runs of a key.
+- **"At most `limit`" holds only on a store with `tryAdmitSingleton`.** The Lucid and in-memory stores have it. A custom store without it falls back to the scan described under [Store support](#store-support), and replicas can then briefly run more than `limit` runs of a key. The scan marks no holder either, so on such a store a limit of `0` also parks a holder that resumes (it does not keep its slot), `singletonQueue` counts every active run as waiting (`holders: 0`), and no `singleton.admitted` event is emitted.
 - **`maxQueueDepth` is a soft cap.** The capacity check is a count taken before the run is written, not part of the slot claim. Starts for the same key that arrive at the same moment on different instances can each pass it, so the backlog can end up a few runs past `limit + maxQueueDepth`. Treat it as back-pressure, not as an exact bound.
 - **A crashed holder blocks its key until recovery.** Its slot is held through the crash, so waiters keep waiting until a worker loop's recovery pass re-drives it (after its lease expires, `leaseMs`, 30 s by default) and it settles. With no worker loop running, that never happens.
 - **Waiters poll.** A waiter that misses the release notification (the releasing instance died first) claims the slot on its next retry, about a second later, and each retry is a store round-trip. A long same-key backlog costs one claim per waiter per second.

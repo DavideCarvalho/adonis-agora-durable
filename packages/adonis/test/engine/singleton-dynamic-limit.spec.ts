@@ -143,12 +143,14 @@ describe('singleton dynamic limit', () => {
     );
   });
 
-  it('rejects a dynamic limit that answers anything but a positive integer', async () => {
-    const cfg = { key: () => 'k', limit: () => 0 };
-    await expect(resolveSingletonLimit(cfg, 'k', {})).rejects.toThrow(/positive integer/);
+  it('rejects a dynamic limit that answers anything but a non-negative integer', async () => {
+    await expect(
+      resolveSingletonLimit({ key: () => 'k', limit: () => -1 }, 'k', {}),
+    ).rejects.toThrow(/non-negative integer/);
     await expect(
       resolveSingletonLimit({ key: () => 'k', limit: () => 1.5 }, 'k', {}),
-    ).rejects.toThrow(/positive integer/);
+    ).rejects.toThrow(/non-negative integer/);
+    expect(await resolveSingletonLimit({ key: () => 'k', limit: () => 0 }, 'k', {})).toBe(0);
     expect(await resolveSingletonLimit({ key: () => 'k' }, 'k', {})).toBe(1);
     expect(await resolveSingletonLimit({ key: () => 'k', limit: 4 }, 'k', {})).toBe(4);
   });
