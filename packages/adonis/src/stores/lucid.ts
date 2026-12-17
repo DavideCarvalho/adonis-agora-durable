@@ -305,18 +305,19 @@ export class LucidStateStore implements StateStore {
    */
   async createRun(run: WorkflowRun): Promise<void> {
     if (normalizeAttributeRows(run.id, run.searchAttributes).length === 0) {
-      // Nothing to index: the insert, then clear any attribute rows a deleted run of this id left,
-      // as two statements. The insert goes first, so a run that already exists keeps its rows.
+      // Nothing to index: the insert, then clear any attribute rows a deleted run of this id left.
+      // The insert goes first, so a run that already exists keeps its rows. On Postgres both are one
+      // statement: the delete is a data-modifying CTE keyed on the id the insert returned, so it
+      // only runs when the insert wrote.
       const hot = this.hot();
       if (hot) {
         const row = runToRow(run) as unknown as Record<string, unknown>;
         const keys = Object.keys(row);
         const inserted = await hot.rows(
-          this.sql.insertRunIfAbsent(keys),
+          this.sql.insertRunIfAbsentClearingAttributes(keys),
           keys.map((k) => row[k]),
         );
         if (inserted.length === 0) throw new RunAlreadyExistsError(run.id);
-        await hot.run(this.sql.deleteAttributes, [run.id]);
         return;
       }
       const client = this.client();
@@ -2313,15 +2314,17 @@ interface HotStatements {
   releaseUnlessWake: string;
   lockedBy: string;
   renewLock: string;
-  deleteAttributes: string;
   checkpointsForSettle: string;
   replayCheckpoints: string;
   countCheckpoints: string;
   oldestBufferedSignal: string;
   deleteBufferedSignal: string;
   bufferedEvents: string;
-  /** `INSERT` of a run that writes nothing when its id is taken, returning the id it wrote. */
-  insertRunIfAbsent(keys: string[]): string;
+  /**
+   * `INSERT` of a run that writes nothing when its id is taken, returning the id it wrote; when it
+   * writes, it also deletes the attribute rows of that id.
+   */
+  insertRunIfAbsentClearingAttributes(keys: string[]): string;
   /** `INSERT` of a checkpoint that writes nothing when its position is taken. */
   insertCheckpointIfAbsent(keys: string[]): string;
   /** `UPDATE` of one run's columns `keys`, with a status predicate when `conditional`. */
@@ -2395,17 +2398,19 @@ function hotStatements(schema: string | undefined): HotStatements {
     releaseUnlessWake: `update ${RUNS_T} set "locked_by" = null, "locked_until" = null where "id" = ? and "locked_by" = ? and "wake_requested_at" is null`,
     lockedBy: `select "locked_by" from ${RUNS_T} where "id" = ? limit 1`,
     renewLock: `update ${RUNS_T} set "locked_until" = ? where "id" = ? and "locked_by" = ?`,
-    deleteAttributes: `delete from ${ATTRIBUTES_T} where "run_id" = ?`,
     checkpointsForSettle: `select ${CHECKPOINT_LIST} from ${CHECKPOINTS_T} where "run_id" = ? and "seq" = any(?)`,
     replayCheckpoints: `select ${CHECKPOINT_LIST} from ${CHECKPOINTS_T} where "run_id" = ? order by "seq" asc`,
     countCheckpoints: `select count(*) as "count" from ${CHECKPOINTS_T} where "run_id" = ? and "seq" >= ? and "seq" <= ? and "status" = any(?)`,
     oldestBufferedSignal: `select ${BUFFERED_SIGNAL_LIST} from ${SIGNALS_T} where "token" = ? order by "id" asc limit 1`,
     deleteBufferedSignal: `delete from ${SIGNALS_T} where "id" = ?`,
     bufferedEvents: `select ${BUFFERED_EVENT_LIST} from ${EVENTS_T} where "name" = ? order by "published_at" asc limit ?`,
-    insertRunIfAbsent: (keys) =>
+    insertRunIfAbsentClearingAttributes: (keys) =>
       shapedSql(
-        `insert-run-if-absent:${keys.join(',')}`,
-        () => `${insertSql(RUNS_T, keys)} on conflict ("id") do nothing returning "id"`,
+        `insert-run-if-absent-clearing:${keys.join(',')}`,
+        () =>
+          `with "inserted" as (${insertSql(RUNS_T, keys)} on conflict ("id") do nothing returning "id"), ` +
+          `"cleared" as (delete from ${ATTRIBUTES_T} where "run_id" in (select "id" from "inserted")) ` +
+          `select "id" from "inserted"`,
       ),
     insertCheckpointIfAbsent: (keys) =>
       shapedSql(

@@ -48,13 +48,30 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
     return { db, s };
   }
 
-  it('creates a run without search attributes in two statements and no transaction', async () => {
+  it('creates a run without search attributes in two statements (one on Postgres) and no transaction', async () => {
     const { db, s } = await store();
     try {
       const sql = await statements(db, () => s.createRun(run('r1')));
       expect(opensTransaction(sql)).toBe(false);
-      expect(sql).toHaveLength(2);
+      expect(sql).toHaveLength(name === 'postgres' ? 1 : 2);
       expect((await s.getRun('r1'))?.status).toBe('pending');
+    } finally {
+      await db.manager.closeAll();
+    }
+  });
+
+  it("clears a deleted run's leftover attribute rows, and keeps an existing run's", async () => {
+    const { db, s } = await store();
+    try {
+      // A run with attributes, then its run row removed on its own: its attribute rows are left.
+      await s.createRun(run('r1', { searchAttributes: { region: 'eu' } }));
+      await db.from('durable_workflow_runs').where('id', 'r1').delete();
+      await s.createRun(run('r1'));
+      expect(await db.from('durable_run_attributes').where('run_id', 'r1')).toHaveLength(0);
+      // A create that loses to an existing run leaves that run's attribute rows alone.
+      await s.createRun(run('r2', { searchAttributes: { region: 'us' } }));
+      await expect(s.createRun(run('r2'))).rejects.toThrow();
+      expect(await db.from('durable_run_attributes').where('run_id', 'r2')).toHaveLength(1);
     } finally {
       await db.manager.closeAll();
     }
