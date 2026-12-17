@@ -50,6 +50,7 @@ import {
 import {
   SINGLETON_ACTIVE_STATUSES,
   SINGLETON_ADMITTED_TAG,
+  SINGLETON_RESERVED_TAGS,
   settlesTerminally,
   singletonAdmissionDenialPatch,
   singletonAdmissionTags,
@@ -347,6 +348,7 @@ export class LucidStateStore implements StateStore {
   }
 
   async updateRun(runId: string, patch: Partial<WorkflowRun>): Promise<void> {
+    if ((await this.settleTerminallyHot(runId, undefined, patch)) === true) return;
     const hot = this.hotFor(patch);
     if (hot) {
       const row = await this.releaseSlot(this.client(), runId, patch);
@@ -373,6 +375,7 @@ export class LucidStateStore implements StateStore {
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
   ): Promise<boolean> {
+    if ((await this.settleTerminallyHot(runId, expectedStatuses, patch)) === true) return true;
     const hot = this.hotFor(patch);
     if (hot) {
       const row = await this.releaseSlot(this.client(), runId, patch);
@@ -416,6 +419,41 @@ export class LucidStateStore implements StateStore {
       }
       return applied;
     });
+  }
+
+  /**
+   * A terminal settle (no search attributes) on the Postgres hot path, as ONE statement instead of
+   * `BEGIN` + `SELECT tags … FOR UPDATE` + `UPDATE` + `COMMIT`. A patch carrying its own `tags` has
+   * the singleton markers stripped from them in JS, as {@link releaseSlot} does. Without `tags`, the
+   * UPDATE only matches a row whose stored tags carry no singleton marker: such a run holds no slot,
+   * so there is nothing to release and the tags stay as they are, and the database checks it in the
+   * same statement that writes (an admission committing concurrently makes the row not match).
+   *
+   * `true` when the write was applied. `undefined` when this path does not apply or did not match
+   * (a marker in the tags, a status outside `expectedStatuses`, a missing row): the caller then runs
+   * its general path, which decides the status and releases the slot exactly as before.
+   */
+  private async settleTerminallyHot(
+    runId: string,
+    expectedStatuses: RunStatus[] | undefined,
+    patch: Partial<WorkflowRun>,
+  ): Promise<true | undefined> {
+    if (!settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
+    const hot = this.hot();
+    if (!hot) return undefined;
+    const ownTags = 'tags' in patch;
+    const row = await this.releaseSlot(this.client(), runId, patch, !ownTags);
+    const keys = Object.keys(row);
+    if (keys.length === 0) return undefined;
+    const { count } = await hot.run(
+      this.sql.settleRun(keys, expectedStatuses !== undefined, !ownTags),
+      [
+        ...keys.map((k) => row[k]),
+        runId,
+        ...(expectedStatuses !== undefined ? [expectedStatuses] : []),
+      ],
+    );
+    return count === 1 ? true : undefined;
   }
 
   /**
@@ -465,6 +503,7 @@ export class LucidStateStore implements StateStore {
     trx: Client,
     runId: string,
     patch: Partial<WorkflowRun>,
+    keepStoredTags = false,
   ): Promise<Record<string, unknown>> {
     const row = runPatchToRow(patch);
     // A patch CLEARING the remote-workflow decision marker (cancel, requeue, settle) on a schema
@@ -485,7 +524,7 @@ export class LucidStateStore implements StateStore {
     ) {
       delete row.wake_requested_at;
     }
-    if (!settlesTerminally(patch)) return row;
+    if (!settlesTerminally(patch) || keepStoredTags) return row;
     let tags: string[] | undefined;
     if ('tags' in patch) {
       tags = patch.tags;
@@ -2287,6 +2326,11 @@ interface HotStatements {
   insertCheckpointIfAbsent(keys: string[]): string;
   /** `UPDATE` of one run's columns `keys`, with a status predicate when `conditional`. */
   updateRun(keys: string[], conditional: boolean): string;
+  /**
+   * {@link updateRun} for a terminal settle; with `unmarked`, it also only matches a row whose tags
+   * carry no singleton marker (see `LucidStateStore.settleTerminallyHot`).
+   */
+  settleRun(keys: string[], conditional: boolean, unmarked: boolean): string;
 }
 
 /** A quoted, schema-qualified table name for raw SQL: `"schema"."table"`, or `"table"`. */
@@ -2374,6 +2418,17 @@ function hotStatements(schema: string | undefined): HotStatements {
         const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
         const where = conditional ? `"id" = ? and "status" = any(?)` : `"id" = ?`;
         return `update ${RUNS_T} set ${set} where ${where}`;
+      }),
+    settleRun: (keys, conditional, unmarked) =>
+      shapedSql(`settle-run:${conditional}:${unmarked}:${keys.join(',')}`, () => {
+        const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
+        const status = conditional ? ` and "status" = any(?)` : '';
+        // The markers are literals (no LIKE metacharacter, no quote): JSON writes each as `"<tag>"`.
+        const marks = SINGLETON_RESERVED_TAGS.map(
+          (tag) => `"tags" not like '%${JSON.stringify(tag)}%'`,
+        ).join(' and ');
+        const tags = unmarked ? ` and ("tags" is null or (${marks}))` : '';
+        return `update ${RUNS_T} set ${set} where "id" = ?${status}${tags}`;
       }),
   };
   hotStatementsBySchema.set(cacheKey, statements);

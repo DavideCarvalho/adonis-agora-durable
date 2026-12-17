@@ -37,7 +37,7 @@ const run = (id: string, over: Partial<WorkflowRun> = {}): WorkflowRun => ({
   ...over,
 });
 
-describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
+describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) => {
   async function store() {
     const db = await makeStoreDb();
     const s = new LucidStateStore(db);
@@ -111,15 +111,36 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
     }
   });
 
-  it('a terminal settle still runs in a transaction', async () => {
+  it('a terminal settle of a run holding a singleton slot runs in a transaction', async () => {
     const { db, s } = await store();
     try {
-      await s.createRun(run('r1', { status: 'running' }));
+      await s.createRun(
+        run('r1', { status: 'running', tags: ['durable:singleton:admitted', 'mine'] }),
+      );
       const sql = await statements(db, () =>
         s.updateRun('r1', { status: 'completed', output: 1, updatedAt: at }),
       );
       expect(opensTransaction(sql)).toBe(true);
-      expect((await s.getRun('r1'))?.status).toBe('completed');
+      const settled = await s.getRun('r1');
+      expect(settled?.status).toBe('completed');
+      expect(settled?.tags).toEqual(['mine']);
+    } finally {
+      await db.manager.closeAll();
+    }
+  });
+
+  it('a terminal settle of a run holding no slot is one statement on Postgres', async () => {
+    const { db, s } = await store();
+    try {
+      await s.createRun(run('r1', { status: 'running', tags: ['mine'] }));
+      const sql = await statements(db, () =>
+        s.updateRun('r1', { status: 'completed', output: 1, updatedAt: at }),
+      );
+      if (name === 'postgres') expect(sql).toHaveLength(1);
+      else expect(opensTransaction(sql)).toBe(true);
+      const settled = await s.getRun('r1');
+      expect(settled?.status).toBe('completed');
+      expect(settled?.tags).toEqual(['mine']);
     } finally {
       await db.manager.closeAll();
     }
