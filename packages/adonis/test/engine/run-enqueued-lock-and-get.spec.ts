@@ -117,4 +117,17 @@ describe('a run taken from the run queue', () => {
     expect(run?.status).toBe('pending');
     expect(run?.lockedBy).toBe('other');
   });
+
+  it('an in-process pickup (runOne) is leased and read in one call too', async () => {
+    const store = new CountingStore();
+    const engine = engineOn(store);
+    await store.createRun(pending('r1'));
+    await engine.runOne('r1');
+    const before = [...store.calls];
+    await engine.drain(1000);
+    expect((await store.getRun('r1'))?.status).toBe('completed');
+    expect(before[0]).toBe('tryLockRunAndGet');
+    expect(before).not.toContain('tryLockRun');
+    expect(before).not.toContain('getRun');
+  });
 });

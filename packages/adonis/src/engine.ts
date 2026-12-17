@@ -6272,12 +6272,23 @@ export class WorkflowEngine {
    */
   private async leaseAndResume(runId: string, recheck = false): Promise<RunResult | null> {
     const nowMs = this.clock();
-    const acquired = await this.store.tryLockRun(
-      runId,
-      this.instanceId,
-      nowMs + this.leaseMs,
-      nowMs,
-    );
+    // Lease and read the run in one round trip when the store can (and no turn of it is in flight
+    // or leased here): the turn then starts from that read (see `claimedRuns`) instead of reading
+    // the run again.
+    const lockAndGet =
+      this.lockedForTurn.has(runId) || this.executionLeases.has(runId)
+        ? undefined
+        : this.store.tryLockRunAndGet;
+    let loaded: WorkflowRun | null = null;
+    const acquired = lockAndGet
+      ? (loaded = await lockAndGet.call(
+          this.store,
+          runId,
+          this.instanceId,
+          nowMs + this.leaseMs,
+          nowMs,
+        )) !== null
+      : await this.store.tryLockRun(runId, this.instanceId, nowMs + this.leaseMs, nowMs);
     if (!acquired) {
       // A wake (not a start) that lost the lease race may postdate the holder's snapshot.
       if (recheck) this.trackEffect(this.requestWake(runId, undefined));
@@ -6286,8 +6297,13 @@ export class WorkflowEngine {
     // resume() checks the namespace and throws NamespaceMismatch when it doesn't match (releasing the
     // lease) — a foreign run leased here is simply skipped rather than run.
     this.lockedForTurn.add(runId);
+    const claimed = loaded;
+    if (claimed) this.claimedRuns.set(runId, claimed);
     return this.resumeImplicit(runId)
-      .finally(() => this.lockedForTurn.delete(runId))
+      .finally(() => {
+        this.lockedForTurn.delete(runId);
+        if (claimed && this.claimedRuns.get(runId) === claimed) this.claimedRuns.delete(runId);
+      })
       .catch(async (err) => {
         if (err instanceof NamespaceMismatch) return null;
         if (err instanceof WorkflowNotRegistered) {
