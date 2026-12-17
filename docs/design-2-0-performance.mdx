@@ -1,0 +1,169 @@
+---
+title: 'Design: durable 2.0 performance'
+description: What durable 2.0 changes to make workflows faster, why, and what it costs in compatibility.
+icon: Gauge
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+<Callout type="warn">
+  Design document for the next major version. It is not released or versioned. The numbers come from
+  the benches in `packages/adonis/bench` (`results-2-0.md`); the breaking changes are listed in full
+  in `docs/migration-notes-2-0-raw.md`.
+</Callout>
+
+## Goal
+
+Make a durable workflow cost as little as possible per step and per run, without changing how a
+workflow is written (`ctx.step`, `ctx.localStep`, `ctx.sleep`, signals and children keep their
+semantics: deterministic replay, at-least-once steps, crash recovery, several engine instances).
+Breaking changes are allowed where they buy a measured win.
+
+## Where 1.7 spends its time
+
+On a database-backed store the engine's cost is dominated by round trips to the database. CPU
+follows, since every statement is built, sent, parsed and mapped. Statement counts are
+deterministic, while wall clock on a shared machine is not, so they are the primary metric here. The
+1.7 numbers are below (Postgres 17 with the Lucid store, `bench/primitives.mjs` and
+`bench/dispatched-steps.mjs`):
+
+| Scenario | SQL statements | Main contributors |
+| --- | --- | --- |
+| an empty run (start → completed) | 13.9 / run | lock, then read the run; flip `pending` → `running`; read the history; a `BEGIN`/`SELECT … FOR UPDATE`/`UPDATE`/`COMMIT` for the terminal settle (singleton slot release); release the lock; two waiter lookups (parent, `waitForRun`); a wake-reason scan; a separate attribute `DELETE` after the insert |
+| `ctx.localStep` | 4.4 / step (3 of them per step) | a read of the step's checkpoint, a `running` checkpoint, the `completed` checkpoint |
+| `ctx.step` (dispatched, sticky) | 6 / step steady state, 9 / step overall | settle the result, lock and read the run, insert the `pending` row, park the run `suspended`, re-check the waited seqs (`COUNT`), release the lock |
+| `ctx.sleep` | 11.7 / sleep | timer checkpoint, park, unlock, timer scan, lock, read, history, … |
+| `ctx.child` | 32.6 / child | two full run lifecycles plus the waiter handshake |
+
+A turn (one execution of the body between two suspensions) is built from separate small steps:
+take the lease, read the run, mark it running, read the history, run the body, write the outcome,
+release the lease, re-check for races. Each step is its own statement, and several of them exist
+only to close races between the others.
+
+## The 2.0 design: one statement per state transition
+
+The run row is the unit of ownership. In 2.0 every transition of that row is a single statement,
+and that statement also does the reads and the race checks the transition needs. Postgres runs each
+of these as one statement (CTEs and `RETURNING`). The other dialects (SQLite, MySQL) keep the
+multi-statement composition behind the same store method, so they stay correct but do not gain as
+much.
+
+### 1. Turn start: lease + start + history in one statement
+
+`StateStore.beginTurn(runId, owner, leaseUntil, now, { history })` replaces `tryLockRunAndGet`,
+the `pending` → `running` compare-and-set (`markStarted`), and the history read
+(`listCheckpointsForReplay`):
+
+```sql
+with prev as (select id, status from runs where id = $1 for update)
+update runs r set locked_by = $2, locked_until = $3,
+       status = case when r.status = 'pending' then 'running' else r.status end,
+       updated_at = case when r.status = 'pending' then $5 else r.updated_at end
+from prev
+where r.id = prev.id and (r.locked_until is null or r.locked_until <= $4)
+  and r.status not in ('completed','failed','cancelled','dead')
+returning r.*, prev.status as prev_status,
+  (select json_agg(c order by c.seq) from checkpoints c where c.run_id = r.id) as history
+```
+
+The history is aggregated only when the engine has no warm (sticky) continuation for the run. The
+engine learns from `prev_status` whether this turn started the run (so it emits `run.started`).
+A singleton run's start tag is still written by the admission gate, which singleton runs already
+go through. Saves 2–3 statements per turn.
+
+### 2. Terminal settle: outcome + slot release + lease release in one `UPDATE`
+
+1.7 wraps every terminal write in a transaction that reads the run's tags `FOR UPDATE`, so that it
+can drop the singleton admission marker, and then releases the lease in a separate statement. 2.0
+computes the tag removal inside the `UPDATE` (only when the tags contain a singleton marker), and
+releases the lease in the same statement when it is still this instance's:
+
+```sql
+update runs set status = $1, output = $2, error = $3, updated_at = $4,
+  tags = case when tags like '%"singleton:%' then (… json minus markers …) else tags end,
+  locked_by = case when locked_by = $owner then null else locked_by end,
+  locked_until = case when locked_by = $owner then null else locked_until end
+where id = $id and status = any($eligible)
+returning wake_requested_at
+```
+
+It saves 4 statements per finished run on Postgres (`BEGIN`, `SELECT … FOR UPDATE`, `COMMIT`, and
+the release).
+
+### 3. Suspend: park + conditional release + race re-check in one statement
+
+A turn that suspends wrote `suspended` + `wake_at`, then released the lease unless a wake had been
+requested meanwhile, and then (one macrotask later) counted the waited seqs to close the
+settle-versus-park race. 2.0 does all three in one statement:
+
+```sql
+update runs set status = 'suspended', wake_at = $w, updated_at = $u,
+  locked_by    = case when locked_by = $owner and wake_requested_at is null then null else locked_by end,
+  locked_until = case when locked_by = $owner and wake_requested_at is null then null else locked_until end
+where id = $id and status = any($eligible)
+returning (locked_by is null) as released,
+  exists(select 1 from checkpoints where run_id = $id and seq = any($waitSeqs)
+         and status in ('completed','failed')) as settled
+```
+
+The re-check runs inside the statement that releases the lease. A settle that committed before the
+statement is seen by the `exists`. A settle that commits after it finds the lease free and takes the
+turn itself. A settle that commits in between is blocked on the row lock until the release commits,
+so it too finds the lease free. This is the same guarantee as 1.7's post-release `COUNT`, in one
+round trip instead of three.
+
+### 4. Local steps: no read past the history frontier, no `running` write for fast steps
+
+* **History frontier.** A turn reads the whole history at its start (`beginTurn`), under the lease.
+  Past the highest position any primitive has ever claimed (the highest checkpoint seq or waiter
+  seq), nothing can exist, because only a primitive that claimed a position can have something
+  written there. The context tracks that frontier and skips the per-primitive store read beyond it.
+  A sticky continuation tracks the positions its own body claimed. The store's history read
+  returns the frontier (`StateStore.beginTurn(...).frontier`), which includes the waiter seqs,
+  since an unbounded `waitForSignal` writes only a waiter row.
+* **Lazy `running` marker.** `trackStepStart` was `true` by default, so every local step wrote a
+  `running` checkpoint and then overwrote it with `completed`. In 2.0 the default is
+  `trackStepStart: { afterMs: 1000 }`: the `running` row is written only if the body is still
+  executing after `afterMs`. The `step.started` event still fires at once. Fast steps write one
+  row, and a slow step is still visible while it runs. `true` keeps the 1.x behaviour, and `false`
+  turns the marker off.
+
+A local step goes from 3 statements to 1.
+
+### 5. Run creation
+
+A run's attribute rows are deleted together with the run (every delete path already does it, and
+the 2.0 migration removes orphans), so `createRun` no longer issues a defensive `DELETE` from the
+attributes table after each insert.
+
+### 6. Dropping 1.x compatibility paths
+
+Probes and shims that exist only so that a 2.x engine can run on a pre-1.x or partially migrated
+schema are removed. The engine requires the 2.0 schema and checks for it once at boot
+(`durable_schema_meta`). Examples: probing for optional columns (`wake_requested_at`,
+`awaiting_decision_task_id`, …) before reads and writes, and the `undefined` namespace treated as
+"belongs to everyone".
+
+## Options evaluated and not taken (yet)
+
+| Idea | Verdict |
+| --- | --- |
+| `UNLOGGED` tables | Rejected. A Postgres crash truncates them, so a durability engine cannot use them. |
+| Binary/compact codec for payloads | Not a bottleneck. Payload parse/stringify is a small share of engine CPU in the profiles, and binary payloads would break the console, SQL debugging and the cross-language (Python) protocol. |
+| Removing replay entirely (snapshotted continuation state) | Rejected. A JavaScript closure cannot be serialised, so it would mean a new authoring model. Sticky continuations already avoid replay on the hot path, and the frontier rule removes most of the remaining reads. |
+| Stored procedures | Not needed. A data-modifying CTE gives one round trip without a deploy-time `CREATE FUNCTION` to keep in sync with the engine version. |
+| Partitioned tables | Out of scope for per-step cost. They help retention (dropping a partition instead of `DELETE`) and could come later as an opt-in schema. |
+| `LISTEN/NOTIFY` wakeups | Wakeups between instances already arrive by push on the broker transports (BullMQ/queue). It only matters for the db transport. See the measurements in `results-2-0.md`. |
+
+## Compatibility summary
+
+* **Store interface.** `beginTurn`, `settleTerminal` and `parkSuspended` are required.
+  `tryLockRunAndGet` and `listCheckpointsForReplay` are removed, and the optional
+  `releaseRunLockUnlessWakeRequested`/`countCheckpoints` fallbacks are no longer used on the turn
+  path. Third-party stores must implement the new methods. The in-memory store and the conformance
+  kit show the contract.
+* **Schema.** 2.0 requires the 2.0 schema meta version. The data migration is in
+  `migration-notes-2-0-raw.md`.
+* **Behaviour.** `trackStepStart` defaults to `{ afterMs: 1000 }`.
+* **Cluster.** 1.x and 2.0 engines must not run against the same store at the same time. The
+  cutover procedure is in the migration notes.
