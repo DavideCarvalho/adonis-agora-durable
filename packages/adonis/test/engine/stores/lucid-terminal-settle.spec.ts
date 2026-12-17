@@ -88,5 +88,47 @@ describe.each(dbBackends({ mysql: true }))(
         client.off('query', onQuery);
       }
     });
+
+    it("lets go of the owner's lease in the same write when asked (settleRunReleasingLease)", async () => {
+      const { store } = await lucid();
+      const settle = { status: 'completed' as const, output: 2, updatedAt: new Date() };
+      await store.createRun(run('r1', ['user-tag']));
+      expect(await store.tryLockRun('r1', 'me', 10_000, 0)).toBe(true);
+      const done = await store.settleRunReleasingLease('r1', ['running'], settle, 'me');
+      if (name !== 'postgres') {
+        // Not taken here: the caller writes with updateRunIf and lets go of the lease itself.
+        expect(done).toBeUndefined();
+        return;
+      }
+      expect(done).toEqual({ applied: true, released: true });
+      const r1 = await store.getRun('r1');
+      expect(r1).toMatchObject({ status: 'completed', output: 2, tags: ['user-tag'] });
+      expect(r1?.lockedBy).toBeUndefined();
+
+      // Another owner's lease is left alone.
+      await store.createRun(run('r2'));
+      expect(await store.tryLockRun('r2', 'other', 10_000, 0)).toBe(true);
+      expect(await store.settleRunReleasingLease('r2', ['running'], settle, 'me')).toEqual({
+        applied: true,
+        released: true,
+      });
+      expect((await store.getRun('r2'))?.lockedBy).toBe('other');
+
+      // A run holding a singleton slot takes the general path: settled, slot released, lease kept.
+      await store.createRun(run('r3', ['user-tag', SINGLETON_ADMITTED_TAG]));
+      expect(await store.tryLockRun('r3', 'me', 10_000, 0)).toBe(true);
+      expect(await store.settleRunReleasingLease('r3', ['running'], settle, 'me')).toEqual({
+        applied: true,
+        released: false,
+      });
+      const r3 = await store.getRun('r3');
+      expect(r3).toMatchObject({ status: 'completed', tags: ['user-tag'], lockedBy: 'me' });
+
+      // The status guard: nothing written, lease kept.
+      expect(
+        await store.settleRunReleasingLease('r3', ['running'], { status: 'failed' }, 'me'),
+      ).toEqual({ applied: false, released: false });
+      expect((await store.getRun('r3'))?.status).toBe('completed');
+    });
   },
 );

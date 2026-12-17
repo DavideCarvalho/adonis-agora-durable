@@ -378,6 +378,15 @@ export class LucidStateStore implements StateStore {
     patch: Partial<WorkflowRun>,
   ): Promise<boolean> {
     if ((await this.settleTerminallyHot(runId, expectedStatuses, patch)) === true) return true;
+    return this.updateRunIfGeneral(runId, expectedStatuses, patch);
+  }
+
+  /** {@link updateRunIf} without its one-statement terminal settle. */
+  private async updateRunIfGeneral(
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+  ): Promise<boolean> {
     const hot = this.hotFor(patch);
     if (hot) {
       const row = await this.releaseSlot(this.client(), runId, patch);
@@ -439,6 +448,7 @@ export class LucidStateStore implements StateStore {
     runId: string,
     expectedStatuses: RunStatus[] | undefined,
     patch: Partial<WorkflowRun>,
+    owner?: string,
   ): Promise<true | undefined> {
     if (!settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
     const hot = this.hot();
@@ -447,15 +457,38 @@ export class LucidStateStore implements StateStore {
     const row = await this.releaseSlot(this.client(), runId, patch, !ownTags);
     const keys = Object.keys(row);
     if (keys.length === 0) return undefined;
+    if (owner !== undefined && (keys.includes('locked_by') || keys.includes('locked_until'))) {
+      return undefined;
+    }
     const { count } = await hot.run(
-      this.sql.settleRun(keys, expectedStatuses !== undefined, !ownTags),
+      this.sql.settleRun(keys, expectedStatuses !== undefined, !ownTags, owner !== undefined),
       [
         ...keys.map((k) => row[k]),
+        ...(owner !== undefined ? [owner, owner] : []),
         runId,
         ...(expectedStatuses !== undefined ? [expectedStatuses] : []),
       ],
     );
     return count === 1 ? true : undefined;
+  }
+
+  async settleRunReleasingLease(
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    owner: string,
+  ): Promise<{ applied: boolean; released: boolean } | undefined> {
+    if (!settlesTerminally(patch) || 'searchAttributes' in patch || !this.hot()) return undefined;
+    if ('lockedBy' in patch || 'lockedUntil' in patch) return undefined;
+    if (await this.settleTerminallyHot(runId, expectedStatuses, patch, owner)) {
+      return { applied: true, released: true };
+    }
+    // No match on the one-statement path (a singleton slot to release, the status guard, no row):
+    // the general path decides, and the lease is the caller's to let go of.
+    return {
+      applied: await this.updateRunIfGeneral(runId, expectedStatuses, patch),
+      released: false,
+    };
   }
 
   /**
@@ -2388,7 +2421,7 @@ interface HotStatements {
    * {@link updateRun} for a terminal settle; with `unmarked`, it also only matches a row whose tags
    * carry no singleton marker (see `LucidStateStore.settleTerminallyHot`).
    */
-  settleRun(keys: string[], conditional: boolean, unmarked: boolean): string;
+  settleRun(keys: string[], conditional: boolean, unmarked: boolean, releasing?: boolean): string;
 }
 
 /** A quoted, schema-qualified table name for raw SQL: `"schema"."table"`, or `"table"`. */
@@ -2505,9 +2538,15 @@ function hotStatements(schema: string | undefined): HotStatements {
           `and "status" in ('completed', 'failed') order by "seq") as "settled"`
         );
       }),
-    settleRun: (keys, conditional, unmarked) =>
-      shapedSql(`settle-run:${conditional}:${unmarked}:${keys.join(',')}`, () => {
-        const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
+    settleRun: (keys, conditional, unmarked, releasing = false) =>
+      shapedSql(`settle-run:${conditional}:${unmarked}:${releasing}:${keys.join(',')}`, () => {
+        // With `releasing`, the owner's lease goes in the same write (two more bindings, the owner
+        // twice, after the `keys` values); another owner's lease is left as it is.
+        const lease = releasing
+          ? `, "locked_by" = case when "locked_by" = ? then null else "locked_by" end` +
+            `, "locked_until" = case when "locked_by" = ? then null else "locked_until" end`
+          : '';
+        const set = keys.map((k) => `${quote(k)} = ?`).join(', ') + lease;
         const status = conditional ? ` and "status" = any(?)` : '';
         // The markers are literals (no LIKE metacharacter, no quote): JSON writes each as `"<tag>"`.
         const marks = SINGLETON_RESERVED_TAGS.map(

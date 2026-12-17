@@ -98,6 +98,13 @@ export class CodecStateStore implements StateStore {
   /** Forwarded verbatim — a lease carries no payload. Bound only when the inner store has it. */
   readonly releaseRunLockUnlessWakeRequested?: (runId: string, owner: string) => Promise<boolean>;
   /** Encodes the patch like {@link updateRunIf}. Bound only when the inner store has it. */
+  readonly settleRunReleasingLease?: (
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    owner: string,
+  ) => Promise<{ applied: boolean; released: boolean } | undefined>;
+  /** Encodes the patch like {@link updateRunIf}. Bound only when the inner store has it. */
   readonly suspendRunReleasingLease?: (
     runId: string,
     expectedStatuses: RunStatus[],
@@ -239,6 +246,11 @@ export class CodecStateStore implements StateStore {
     if (releaseUnlessWake) {
       this.releaseRunLockUnlessWakeRequested = (runId, owner) =>
         releaseUnlessWake.call(inner, runId, owner);
+    }
+    const settleReleasing = inner.settleRunReleasingLease;
+    if (settleReleasing) {
+      this.settleRunReleasingLease = (runId, expectedStatuses, patch, owner) =>
+        settleReleasing.call(inner, runId, expectedStatuses, this.encRunPatch(patch), owner);
     }
     const suspendReleasing = inner.suspendRunReleasingLease;
     if (suspendReleasing) {

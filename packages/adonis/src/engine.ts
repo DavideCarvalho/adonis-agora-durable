@@ -1181,6 +1181,11 @@ interface SuspendReleaseAsk {
   done?: SuspendRelease;
 }
 
+/** A turn's ask that its terminal write let go of the lease too; `released` once it did. */
+interface TerminalReleaseAsk {
+  released?: boolean;
+}
+
 /**
  * The orchestrator. Owns workflow state and replays runs deterministically: each step's
  * result is checkpointed, so on resume a completed step returns its saved output instead of
@@ -3487,18 +3492,22 @@ export class WorkflowEngine {
     // this publish resolves it.
     if (
       snapshot?.ok &&
+      !this.unresolvedSettles.has(event.runId) &&
       this.localSubscribers(name).length === 0 &&
       !snapshot.byEvent.get(name)?.size
     ) {
       return;
     }
-    // The turn that settled the run still holds its lease: publish once it let go.
+    // The turn that settled the run still holds its lease: publish once it let go. Tracked, so
+    // `drain()` waits for the publish's writes too.
     const turns = [...this.inflight].filter(([, runId]) => runId === event.runId).map(([p]) => p);
-    void (async () => {
-      await Promise.allSettled(turns);
-      const run = await this.store.getRun(event.runId);
-      if (run) await this.publishSettled(run);
-    })().catch(() => undefined);
+    this.trackEffect(
+      (async () => {
+        await Promise.allSettled(turns);
+        const run = await this.store.getRun(event.runId);
+        if (run) await this.publishSettled(run);
+      })().catch(() => undefined),
+    );
   }
 
   /**
@@ -8093,6 +8102,7 @@ export class WorkflowEngine {
     run: WorkflowRun,
     outcome: RunOutcome,
     release?: SuspendReleaseAsk,
+    terminalRelease?: TerminalReleaseAsk,
   ): Promise<RunResult> {
     // Zombie fence: this turn's lease was lost mid-execution (renew returned false, or drain
     // released it on timeout) — another instance owns and is (re)executing the run. This outcome
@@ -8108,18 +8118,20 @@ export class WorkflowEngine {
       // resurrect/clobber it — the conditional write (status still one of SETTLE_ELIGIBLE_STATUSES) is
       // the guard; the database, not a prior JS read, arbitrates. Also clears any error from an
       // earlier failed-then-retried attempt — a completed run is a success.
-      const applied = await this.store.updateRunIf(
+      const patch = this.withLifecycleMarker(run, {
+        status: 'completed',
+        output: outcome.output,
+        error: undefined,
+        updatedAt,
+      });
+      const applied = await this.writeTerminal(
         run.id,
         SETTLE_ELIGIBLE_STATUSES,
-        this.withLifecycleMarker(run, {
-          status: 'completed',
-          output: outcome.output,
-          error: undefined,
-          updatedAt,
-        }),
+        patch,
+        terminalRelease,
       );
       if (!applied) return this.echoCurrentStatus(run.id);
-      this.emit({
+      this.emitSettled(run.id, patch, {
         type: 'run.completed',
         runId: run.id,
         workflow: run.workflow,
@@ -8131,7 +8143,9 @@ export class WorkflowEngine {
     }
     if (outcome.kind === 'failed') {
       const handed = await this.routeFailure(run, outcome.error);
-      if (handed && handed.kind !== 'failed') return this.settleRun(run, handed);
+      if (handed && handed.kind !== 'failed') {
+        return this.settleRun(run, handed, undefined, terminalRelease);
+      }
       const error = handed?.error ?? outcome.error;
       // Same race as the `completed` branch above — guard identically. ADDITIONALLY exclude
       // `failed`: a stray resume of an already-failed run (a redelivered signal, the settle-recheck
@@ -8141,17 +8155,19 @@ export class WorkflowEngine {
       // (observed: a cascade-requeued child's fresh success lost to the stale buffered failure). A
       // legitimate retry always transitions through `pending`/`running` first (requeue flips the
       // status), so it is unaffected.
-      const applied = await this.store.updateRunIf(
+      const patch = this.withLifecycleMarker(run, {
+        status: 'failed',
+        error,
+        updatedAt,
+      });
+      const applied = await this.writeTerminal(
         run.id,
         SETTLE_ELIGIBLE_STATUSES.filter((s) => s !== 'failed'),
-        this.withLifecycleMarker(run, {
-          status: 'failed',
-          error,
-          updatedAt,
-        }),
+        patch,
+        terminalRelease,
       );
       if (!applied) return this.echoCurrentStatus(run.id);
-      this.emit({
+      this.emitSettled(run.id, patch, {
         type: 'run.failed',
         runId: run.id,
         workflow: run.workflow,
@@ -8209,6 +8225,70 @@ export class WorkflowEngine {
     });
     return { runId: run.id, status: 'suspended' };
   }
+
+  /**
+   * A turn's terminal write: {@link StateStore.updateRunIf}, or, when the turn asked for it
+   * (`release`) and the store can, the same write letting go of this instance's lease
+   * ({@link StateStore.settleRunReleasingLease}); `release.released` then says the lease went.
+   */
+  private writeTerminal(
+    runId: string,
+    expected: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    release: TerminalReleaseAsk | undefined,
+  ): Promise<boolean> {
+    const settle = release ? this.store.settleRunReleasingLease : undefined;
+    if (!settle || !release) return this.store.updateRunIf(runId, expected, patch);
+    return this.writeTerminalReleasing(runId, expected, patch, release, settle);
+  }
+
+  private async writeTerminalReleasing(
+    runId: string,
+    expected: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    release: TerminalReleaseAsk,
+    settle: NonNullable<StateStore['settleRunReleasingLease']>,
+  ): Promise<boolean> {
+    const done = await settle.call(this.store, runId, expected, patch, this.instanceId);
+    if (!done) return this.store.updateRunIf(runId, expected, patch);
+    if (done.released) {
+      release.released = true;
+      // A lease given away on purpose: its renewals stop, and a failing one is not a takeover.
+      const lease = this.executionLeases.get(runId);
+      if (lease) lease.handedOff = true;
+    }
+    return done.applied;
+  }
+
+  /**
+   * Emit a run's terminal event after its terminal write `patch` applied. A write that left the
+   * run's lifecycle owed set unresolved (the fleet's subscriptions were not read yet: the pending
+   * marker and no owed tag) is published even when the subscriptions read since show no subscriber:
+   * that publish is what drops the marker.
+   */
+  private emitSettled(
+    runId: string,
+    patch: Partial<WorkflowRun>,
+    event: Omit<EngineEvent, 'at'>,
+  ): void {
+    const tags = patch.tags;
+    const unresolved =
+      tags?.includes(LIFECYCLE_PENDING_TAG) === true &&
+      !tags.some((t) => t.startsWith(LIFECYCLE_OWED_TAG_PREFIX));
+    if (!unresolved) {
+      this.emit(event);
+      return;
+    }
+    this.unresolvedSettles.add(runId);
+    try {
+      this.emit(event);
+    } finally {
+      this.unresolvedSettles.delete(runId);
+    }
+  }
+
+  /** Runs whose terminal event is being emitted right now with an unresolved owed set. */
+  private readonly unresolvedSettles = new Set<string>();
 
   /**
    * Re-read a run's CURRENT persisted state and report it as a `RunResult` — called when an
@@ -9381,8 +9461,9 @@ export class WorkflowEngine {
     outcome: RunOutcome,
     compensations: Compensation[],
     release?: SuspendReleaseAsk,
+    terminalRelease?: TerminalReleaseAsk,
   ): Promise<RunResult> {
-    const settled = await this.settleRun(run, outcome, release);
+    const settled = await this.settleRun(run, outcome, release, terminalRelease);
     if (settled.status !== 'cancelling' || this.leaseLostRuns.has(run.id)) return settled;
     return this.compensateAndCancel(run, compensations);
   }
@@ -9512,6 +9593,8 @@ export class WorkflowEngine {
     // Set when the suspend's own write already let go of the lease (`true`) or found a wake keeping
     // it (`false`); undefined when the lease is still to be let go of the usual way.
     let releasedWithSuspend: boolean | undefined;
+    // Set when the turn's terminal write let go of the lease too (see `writeTerminal`).
+    const terminalRelease: TerminalReleaseAsk = {};
     const ctx = warm
       ? undefined
       : createWorkflowCtx(
@@ -9565,7 +9648,13 @@ export class WorkflowEngine {
       if (this.takeCancelIntent(run.id)) {
         return await this.compensateAndCancel(run, compensations);
       }
-      return await this.settleOrUnwind(run, { kind: 'completed', output }, compensations);
+      return await this.settleOrUnwind(
+        run,
+        { kind: 'completed', output },
+        compensations,
+        undefined,
+        terminalRelease,
+      );
     } catch (err) {
       if (err instanceof ContinueAsNew) {
         // Hand off to a fresh execution with a clean history: persist the next run (`<id>~N`), then
@@ -9707,7 +9796,13 @@ export class WorkflowEngine {
         await this.runCompensation(run, comp, i);
       }
       // The saga is undone already: a cancel persisted meanwhile only needs the `cancelled` settle.
-      return await this.settleOrUnwind(run, { kind: 'failed', error }, []);
+      return await this.settleOrUnwind(
+        run,
+        { kind: 'failed', error },
+        [],
+        undefined,
+        terminalRelease,
+      );
     } finally {
       // Release the recovery lease once the run reaches a terminal/suspended state, so the
       // next instance (or the timer poller) can pick it up promptly. Owner-scoped: if this turn's
@@ -9737,7 +9832,8 @@ export class WorkflowEngine {
           const served = this.turnServedWakes.get(run.id);
           if (served && served.size > 0) this.trackEffect(this.dropWakeReasons(run.id, served));
         } else if (settledSuspended) released = await this.letGoOfSuspendedTurn(run.id);
-        else await this.store.releaseRunLock(run.id, this.instanceId);
+        else if (!terminalRelease.released)
+          await this.store.releaseRunLock(run.id, this.instanceId);
       } catch (releaseErr) {
         console.warn(
           `[adonis-durable] releasing the lease of run ${run.id} failed (it expires on its own and recovery re-drives): ${

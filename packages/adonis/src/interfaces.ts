@@ -798,6 +798,23 @@ export interface StateStore {
   releaseRunLockUnlessWakeRequested?(runId: string, owner: string): Promise<boolean>;
 
   /**
+   * A turn's terminal settle and the release of its lease, in one round trip when the store can:
+   * {@link updateRunIf} with `patch` (a terminal patch without search attributes or lease columns)
+   * that, on the store's one-statement path, also lets go of `owner`'s lease (another owner's is left
+   * as it is). Resolves `applied` as {@link updateRunIf} would, and `released` when the lease went
+   * with it; with `released: false` the lease is still the caller's to let go of.
+   *
+   * Resolves `undefined` when the store does not take this patch here (the caller then calls
+   * {@link updateRunIf}). Optional: without it the engine always does.
+   */
+  settleRunReleasingLease?(
+    runId: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    owner: string,
+  ): Promise<{ applied: boolean; released: boolean } | undefined>;
+
+  /**
    * A suspending turn's last writes, in one round trip: {@link updateRunIf} with `patch` (a
    * non-terminal patch that leaves the lease columns alone) and, when it applies, the release
    * {@link releaseRunLockUnlessWakeRequested} would make of `owner`'s lease, decided on the row the
