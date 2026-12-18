@@ -1269,8 +1269,18 @@ export class LucidStateStore implements StateStore {
           .update({ locked_by: owner, locked_until: leaseUntilMs });
         return (await trx.from(this.t.runs).whereIn('id', ids)) as RunRow[];
       });
+    } else if (this.oneStatementDialect() === 'sqlite') {
+      // One statement too (from the 1.x branch): SQLite has UPDATE … RETURNING, and a single writer,
+      // so the oldest free rows the subquery picks are leased before any other claimer runs.
+      rows = (await updateReturning(
+        client,
+        client
+          .from(this.t.runs)
+          .whereIn('id', oldest(client.from(this.t.runs)))
+          .update({ locked_by: owner, locked_until: leaseUntilMs }),
+      )) as unknown as RunRow[];
     } else {
-      // SQLite has no row locks to skip: each run is taken with the lease's own compare-and-set.
+      // Another dialect: each run is taken with the lease's own compare-and-set.
       const claimed: WorkflowRun[] = [];
       const candidates = (await free(client.from(this.t.runs))
         .orderBy('created_at', 'asc')
@@ -3108,6 +3118,18 @@ function upsertCheckpointSql(
   }
   upsertTexts.set(cacheKey, text);
   return text;
+}
+
+/**
+ * Run the UPDATE `query` (built, not yet run) as `UPDATE … RETURNING *` (SQLite, whose Lucid query
+ * builder does not return rows from an update).
+ */
+async function updateReturning(
+  client: Client,
+  query: { toSQL(): { toNative(): { sql: string; bindings: unknown } } },
+): Promise<Array<Record<string, unknown>>> {
+  const { sql, bindings } = query.toSQL().toNative();
+  return rawRows(await client.rawQuery(`${sql} returning *`, bindings as never[]));
 }
 
 /** The rows of a raw query's result, whatever the driver's shape (`pg`, `mysql2`, SQLite). */
