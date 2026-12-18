@@ -12,6 +12,7 @@
  * BENCH_STEP_CONCURRENCY (per worker, 16), BENCH_LONG_STEPS (1000), BENCH_ROOT (another checkout's
  * `packages/adonis`, built, to bench it with this script: an A/B against a baseline), BENCH_SQL_LOG=1
  * (each engine prints its statements by text), BENCH_PROF=<dir> (engines write a V8 CPU profile).
+ * Also reports Redis commands per step (the server's `INFO commandstats`, whole cluster).
  *
  * Not part of the suite (nothing here is a spec); run it by hand, never alongside the test suite.
  */
@@ -161,7 +162,11 @@ if (role === '--worker') {
     return child;
   };
   const ws = await Promise.all(Array.from({ length: workers }, () => spawn('--worker')));
+  // Redis commands the whole cluster sends during the run (engines and workers), from the server's
+  // own counters: `CONFIG RESETSTAT` now, `INFO commandstats` at the end.
+  const statsRedis = deps.makeRedis();
   const es = await Promise.all(Array.from({ length: engines }, () => spawn('--engine')));
+  await statsRedis.config('RESETSTAT');
   const t0 = performance.now();
   let ids;
   if (scenario === 'throughput') {
@@ -195,6 +200,10 @@ if (role === '--worker') {
     await new Promise((res) => setTimeout(res, 20));
   }
   const ms = performance.now() - t0;
+  const commandstats = await statsRedis.info('commandstats');
+  let redisCalls = 0;
+  for (const m of commandstats.matchAll(/calls=(\d+)/g)) redisCalls += Number(m[1]);
+  await statsRedis.quit();
   const reports = await Promise.all(
     es.map(
       (e) =>
@@ -210,6 +219,7 @@ if (role === '--worker') {
   const out = {
     sqlPerStep: Number((sum('statements') / steps).toFixed(2)),
     stickyHitPct: Number(((100 * sum('hits')) / steps).toFixed(1)),
+    redisCmdsPerStep: Number((redisCalls / steps).toFixed(2)),
     engineCpuMsPerWf: Number((sum('cpuMs') / (scenario === 'throughput' ? WF : 1)).toFixed(2)),
   };
   if (scenario === 'throughput') out.wfPerSec = Number(((WF * 1000) / ms).toFixed(1));

@@ -1265,6 +1265,8 @@ export class WorkflowEngine {
    * release of its lease in one {@link StateStore.settleTurn}, set up by {@link runExecution}.
    */
   private readonly turnEnds = new Map<string, TurnEnd>();
+  /** Runs whose terminal write left their lifecycle owed set unresolved (see withLifecycleMarker). */
+  private readonly unresolvedSettles = new Set<string>();
   /** Whether a run's terminal write found a wake requested (see {@link TurnSettle.woken}). */
   private readonly turnWoken = new Map<string, boolean>();
   /** Runs whose `pending` → `running` flip {@link StateStore.beginTurn} made for this turn. */
@@ -3110,6 +3112,8 @@ export class WorkflowEngine {
     );
     const unresolved = !this.announcedSubscriptionsSnapshot?.ok;
     if (subscribers.length === 0 && !unresolved) return patch;
+    // Its live publish must resolve it, whatever the fleet read says by then (see publishLifecycle).
+    if (unresolved) this.unresolvedSettles.add(run.id);
     const tags = patch.tags ?? run.tags ?? [];
     let traceparent: string | undefined;
     try {
@@ -3472,8 +3476,10 @@ export class WorkflowEngine {
     const name = lifecycleEventName(event.workflow, kind);
     const snapshot = this.announcedSubscriptionsSnapshot;
     // Without a successful read of the fleet the terminal write left the owed set unresolved, and
-    // this publish resolves it.
+    // this publish resolves it — even when a read completed since and finds nobody subscribed.
+    const unresolvedWrite = this.unresolvedSettles.delete(event.runId);
     if (
+      !unresolvedWrite &&
       snapshot?.ok &&
       this.localSubscribers(name).length === 0 &&
       !snapshot.byEvent.get(name)?.size
