@@ -54,7 +54,10 @@ namespace: the Lucid schema heal adds the column as `NOT NULL DEFAULT 'default'`
 reads a missing (`NULL`) value back as `'default'`. An empty string is the default pool too, as it is
 for the transports: an engine configured with `namespace: ''` stamps and polls `'default'`, the stores
 write `''` as `'default'`, and a legacy row stored with `''` reads back as `'default'` and matches every
-`'default'` filter. On a
+`'default'` filter. Since 2.0 that is the whole rule: a run's namespace is authoritative, so an engine
+with `namespace: 'billing'` never runs a row stored without a namespace (1.x let any namespaced engine
+run it). The [2.0 data migration](/docs/durable/migrating-to-2-0#the-data-migration) backfills those rows
+to `'default'`. On a
 `control-plane` it makes the engine the **operator**: it scopes nothing, so the store's poll filters
 no-op, it drives runs of *every* namespace, and its transports stay on the bare prefix. "Seeing
 everyone" is the absence of a namespace on a control plane, not a wildcard value. There is no standalone

@@ -209,19 +209,23 @@ Three consequences follow:
 
 ### In-flight visibility
 
-When a local step's body begins, the engine emits a `step.started` lifecycle event and (by default) writes a `running` checkpoint, so a long step shows up in the [dashboard](/docs/durable/observability/dashboard) the moment it starts — not only once it finishes. The `running` checkpoint is a placeholder overwritten by the step's `completed`/`failed` result; it never short-circuits [replay](/docs/durable/concepts/durability) (only a `completed` checkpoint does), so a crash mid-body simply re-runs the step.
+When a local step's body begins, the engine emits a `step.started` lifecycle event right away. A step that is still running after a second also gets a `running` checkpoint, so a long step shows up in the [dashboard](/docs/durable/observability/dashboard) and the REST/CLI listings while it runs, not only once it finishes. The `running` checkpoint is a placeholder overwritten by the step's `completed`/`failed` result; it never short-circuits [replay](/docs/durable/concepts/durability) (only a `completed` checkpoint does), so a crash mid-body simply re-runs the step. It is written insert-if-absent, so a late marker never overwrites a result that already landed.
 
-Toggle it in `config/durable.ts`:
+Set the threshold, or the old behaviour, in `config/durable.ts`:
 
 ```ts title="config/durable.ts"
 export default defineConfig({
-  trackStepStart: false, // default true
+  trackStepStart: { afterMs: 1000 }, // the default: a marker only for steps slower than 1 s
+  // trackStepStart: true,           // a marker before every step (the 1.x default)
+  // trackStepStart: false,          // never write the marker
 })
 ```
 
-The `step.started` event fires either way; the flag only gates the extra checkpoint write. Set it to `false`
-on hot paths with many short local steps to halve their checkpoint writes, at the cost of in-flight
-visibility that survives a page reload.
+The `step.started` event fires in every mode; the option only gates the extra checkpoint write. A step faster than `afterMs` costs one checkpoint write instead of two, and never shows a transient `running` row. `{ afterMs: 0 }` is the same as `true`.
+
+<Callout type="info">
+  Since 2.0 the default is `{ afterMs: 1000 }`. In 1.x it was `true`. See [Migrating to 2.0](/docs/durable/migrating-to-2-0#default-changes).
+</Callout>
 
 ## Singleton workflows: one run per key
 

@@ -121,7 +121,7 @@ Better still, use the built-in `compensate` option ([Sagas](/docs/durable/reliab
 
 **Symptom:** `ctx.sleep` never wakes, a retry backoff never retries, a `{ timeoutMs }` signal wait never times out, an `executionTimeout` never cancels, or a scheduled workflow never starts.
 
-**Cause:** all of them are driven by the worker loop's phases (`resumeDueTimers`, `sweepTimeouts`, schedules), not by in-process timers. A web process does not run that loop unless you ask it to:
+**Cause:** all of them are driven by the worker loop's phases (`resumeDueTimers`, `sweepTimeouts`, schedules). Since 2.0 the instance that parked a run also wakes a timer due within 5 minutes in-process, so short sleeps can look fine without a loop, but longer timers, timeouts, schedules and anything a restarted process parked still need it. A web process does not run that loop unless you ask it to:
 
 - no `node ace durable:work` process, and no `worker: { embedded: true }`;
 - `worker.embedded` set, but the process is not the `web` environment (the embedded loop deliberately never starts in a console process);
@@ -273,6 +273,22 @@ A bounded wait takes **two** logical positions (the deadline and the wait), so a
 **Cause:** both engines left `namespace` unset, so both are `'default'` — by construction the same pool.
 
 **Fix:** set a distinct `namespace` per pool. See [the two-pools mistake](/docs/durable/reliability/failure-modes#namespaces-the-classic-two-pools-mistake).
+
+## Old runs without a namespace stopped running (2.0)
+
+**Symptom:** after upgrading to 2.0, runs created long ago stay `pending` or `suspended` on an engine with a `namespace`, while new runs work.
+
+**Cause:** the rows have no namespace (`NULL` or `''`). 1.x let any namespaced engine run them; 2.0 treats them as `'default'` runs, so only a `'default'` engine does.
+
+**Fix:** run the 2.0 data migration, which backfills them to `'default'` (see [Migrating to 2.0](/docs/durable/migrating-to-2-0#the-data-migration)), and make sure an engine in the namespace they belong to is running. To move them to another pool, update `durable_workflow_runs.namespace` yourself.
+
+## More Postgres connections, or starts still wait for the poll (2.0)
+
+**Symptom:** after upgrading to 2.0, Postgres counts one more connection per pod (or refuses new ones with `too many connections`), or, behind PgBouncer, a run started by another process still waits for the worker's next poll.
+
+**Cause:** with the default `wakeups: 'push'` and no control plane, each long-running process holds one extra connection that runs `LISTEN`, outside the Lucid pool. `LISTEN` needs a session, so PgBouncer in transaction or statement mode cannot carry it: the hints never arrive, and only the poll finds the work. The listener reconnects on its own and reports nothing to the logs.
+
+**Fix:** budget one extra connection per web and worker process, point the store's connection at Postgres directly (or at a session-mode pool), or set `wakeups: 'poll'` to go back to finding cross-process starts on the poll. See [Push wakeups](/docs/durable/production#push-wakeups).
 
 ## Two copies of @adonis-agora/durable
 

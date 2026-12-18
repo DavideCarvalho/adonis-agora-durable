@@ -103,7 +103,7 @@ The migration creates seven tables (default names, from the `DURABLE_TABLES` con
 | `durable_buffered_events` | [named events](/docs/durable/concepts/sleep-and-signals#reliable-buffered-events) published before any run was waiting, keyed by `name` and indexed `(name, published_at)` for the oldest-first redelivery scan |
 | `durable_schedules` | persisted [schedules](/docs/durable/authoring/persisted-schedules) (`engine.schedules`): `workflow`, `namespace`, `paused`, `next_fire_at`, tags, the engine-owned `spec` / `state` documents, and `created_at` / `updated_at` |
 
-The runs table is indexed on `status` and on `(status, wake_at)` so the worker's `listPendingRuns` and `listDueTimers` scans stay fast, on `(namespace, status, created_at)` for the namespaced poll and recovery queries, on `created_at` for the dashboard's default newest-first listing, and on `(status, updated_at, workflow)` (`durable_runs_retention_idx`) so the retention sweep finds the runs a policy expired instead of reading the whole table ([what it buys](#retention-index)); on Postgres, the partial index `durable_runs_lifecycle_pending_idx` holds only the settled runs that still owe a [lifecycle event](/docs/durable/authoring/lifecycle-events), which the worker lists every 10 s; checkpoints are keyed `(run_id, seq)` with a `(run_id, name)` index for targeted reads and a `(run_id, parallel_group, seq)` index (`durable_step_checkpoints_group_idx`) for the run detail's per-fan reads; signal waiters are indexed on `run_id` (`durable_signal_waiters_run_idx`), which the [`ctx.all`](/docs/durable/authoring/child-workflows) join barrier's per-child lookup and the run-scoped waiter reads use; buffered signals are indexed on `token`; schedules on `(paused, next_fire_at)` for the tick's due scan; and the attributes table is indexed per `(key, value)` so [search-attribute](/docs/durable/concepts/workflows-and-steps#tags) filters push down to SQL.
+The runs table is indexed on `status` and on `(status, wake_at)` so the worker's `listPendingRuns` and `listDueTimers` scans stay fast, on `(namespace, status, created_at)` for the namespaced poll and recovery queries, on `created_at` for the dashboard's default newest-first listing, and on `(status, updated_at, workflow)` (`durable_runs_retention_idx`) so the retention sweep finds the runs a policy expired instead of reading the whole table ([what it buys](#the-retention-index)); on Postgres, the partial index `durable_runs_lifecycle_pending_idx` holds only the settled runs that still owe a [lifecycle event](/docs/durable/authoring/lifecycle-events), which the worker lists every 10 s; checkpoints are keyed `(run_id, seq)` with a `(run_id, name)` index for targeted reads and a `(run_id, parallel_group, seq)` index (`durable_step_checkpoints_group_idx`) for the run detail's per-fan reads; signal waiters are indexed on `run_id` (`durable_signal_waiters_run_idx`), which the [`ctx.all`](/docs/durable/authoring/child-workflows) join barrier's per-child lookup and the run-scoped waiter reads use; buffered signals are indexed on `token`; schedules on `(paused, next_fire_at)` for the tick's due scan; and the attributes table is indexed per `(key, value)` so [search-attribute](/docs/durable/concepts/workflows-and-steps#tags) filters push down to SQL.
 
 ### The retention index
 
@@ -209,6 +209,8 @@ Reach for `autoSchema: false` when the app's database user may not run DDL at bo
 
 <Callout type="warn" title="autoSchema: false means nothing repairs the schema for you">
 With the boot-time provisioning off, a database that is behind the installed library version stays behind. The published migration has already run, so `node ace migration:run` alone does not re-run it. After an upgrade that changes the schema (the changelog says so, and `DURABLE_SCHEMA_REVISION` changes), add a new migration whose `up()` calls `createDurableTables(db, this.db.connectionName)`, the same body as the published one, and run `node ace migration:run`.
+
+This matters most for 2.0: it reads every column of the current schema without probing for it, so an install on `autoSchema: false` with an old migration must run the 2.0 migration (`migrateDurableTo2`, which includes this repair) before 2.0 engines start. See [Migrating to 2.0](/docs/durable/migrating-to-2-0#the-data-migration).
 </Callout>
 
 ## Database schema
@@ -264,9 +266,21 @@ async up() {
 
 The logger only needs a `warn(message: string)` method, which both `console` (the default) and AdonisJS's `Logger` satisfy.
 
+## Dialect requirements
+
+Since 2.0 the store begins and ends every turn with dialect-specific SQL (`beginTurn`, `settleTurn`), which sets a floor on each database:
+
+| Database | Requires | Notes |
+| --- | --- | --- |
+| Postgres | any supported version | `beginTurn` and every `settleTurn` are one statement each. With the default [push wakeups](/docs/durable/production#push-wakeups) each long-running process holds one extra `LISTEN` connection, outside the pool, which needs a direct or session-mode connection (not PgBouncer in transaction or statement mode). |
+| MySQL / MariaDB | MySQL 8.0 or 5.7.22+, MariaDB 10.5+ (`JSON_OBJECT` / `JSON_ARRAYAGG`) | `beginTurn` is an `UPDATE` plus one `SELECT` (MySQL has no `UPDATE … RETURNING`) and reports the start through `LAST_INSERT_ID(expr)`. The checkpoint upsert uses `ON DUPLICATE KEY UPDATE col = VALUES(col)`, deprecated but supported on MySQL 8.x. Tested on MySQL 8.4. |
+| SQLite | 3.35+ (`RETURNING`) | `beginTurn` is one `BEGIN IMMEDIATE` transaction. Only the `better-sqlite3` driver gets the constant-SQL path; `sqlite3` and `libsql` go through Knex's query builder, which is correct but slower, and are not covered by the test suite. |
+
 ## Postgres: the per-step statements
 
 On Postgres, the statements every workflow step runs (the run's lease, read and suspend, the step's `pending` row and its settled result, the turn's checkpoint reads) go to the `pg` connection as constant SQL text instead of being rebuilt by Knex's query builder on every call, which on a busy engine was about a fifth of its CPU. They run on the same Knex pool, and each is still announced as Knex's `query` event. A connection with Lucid's `debug` on keeps the query builder, so its `db:query` events show every statement as before, and so does a store inside a transaction (an app's `wrapInGlobalTransaction()` in tests).
+
+Since 2.0 MySQL (`mysql2`) and SQLite (`better-sqlite3`) send their hot statements as constant SQL too, with the same exceptions: Lucid's `db:query` events and the query reporter no longer see them unless `debug` is on.
 
 ### Prepared statements
 

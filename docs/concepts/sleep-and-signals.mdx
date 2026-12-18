@@ -22,7 +22,7 @@ await ctx.localStep('refine', () => refine(topic))
 
 The first time this line runs, the engine computes the absolute wake time, records it as a `sleep`-kind checkpoint (`kind: 'sleep', wakeAt`), and suspends the run — the run becomes `suspended` and **no compute is consumed** while it waits.
 
-What wakes it: a poller (the [`durable:work`](/docs/durable/cli) loop, or the embedded worker, via `engine.resumeDueTimers()` on every tick — default every second, `--interval`) resumes runs whose stored wake time has passed. There is no `setTimeout` held in memory per sleep, so a restart loses nothing. On resume, the steps before the sleep replay from their checkpoints.
+What wakes it: a poller (the [`durable:work`](/docs/durable/cli) loop, or the embedded worker, via `engine.resumeDueTimers()` on every tick — default every second, `--interval`) resumes runs whose stored wake time has passed. The stored wake time is the source of truth, so a restart loses nothing. Since 2.0 the instance that parked the run also arms an in-process wake for a sleep due within 5 minutes, so the run usually resumes within milliseconds of its wake time instead of on the next tick; the poller stays the backstop for longer sleeps and for a process that went away (see [Push wakeups](/docs/durable/production#push-wakeups)). On resume, the steps before the sleep replay from their checkpoints.
 
 **Replay:** on any re-run, the engine reads the recorded checkpoint first. If the clock has passed the recorded `wakeAt` it returns immediately (the sleep is done); otherwise it re-suspends on the *same* `wakeAt`. The wake time is fixed by the first run's checkpoint, not recomputed on replay — so a clock change or a redeploy can't shift an already-scheduled timer.
 

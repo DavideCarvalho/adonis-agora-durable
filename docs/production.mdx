@@ -73,7 +73,7 @@ What you give up without a control plane is everything that is **broadcast betwe
 | Cross-pod lifecycle events | The dashboard's live tail and `engine.subscribe` only see runs executing on the pod that serves them. `engine.waitForRun(runId)` and the blocking `BaseWorkflow.start(...)` built on it don't hear the events of a run that settles on **another** process (for example a run that suspended on `ctx.sleep` and was resumed by `durable:work`); they see it on their next read of the run, every `waitForRunPollMs` (250 ms by default). Add a control plane to wake them at once. |
 | Instant cancellation | The cancel is durable either way, but the replica currently executing the run is not told. Its in-flight turn (including the `ctx.localStep` it is running) keeps going until the turn ends and its settle is refused; `engine.onCancel` listeners there never fire. |
 | Schedule pause fan-out | A runtime pause/resume from the dashboard (`engine.setSchedulePaused`) applies only to the pod that served the request; other ticking pods keep firing. Pin `paused` in config to pause fleet-wide. |
-| `enqueued` nudge | Other pods are not told a run was enqueued. Nothing in the library subscribes to it by default — it only matters if you wired `engine.onEnqueued` yourself. |
+| `enqueued` nudge | Other pods are not told over Redis that a run was enqueued, so an idle worker loop finds it on its next poll. Since 2.0, a Postgres store carries the same hint over `LISTEN/NOTIFY` when no control plane is configured (see [Push wakeups](#push-wakeups)). |
 
 And someone must still **drive the loop**: run one or more `durable:work` processes, or set `worker.embedded` on the replicas. Several ticking processes are safe — every phase leases before it executes, and schedule windows are idempotent by run id — but each one polls the store.
 
@@ -112,7 +112,29 @@ export default defineConfig({
 })
 ```
 
-A started run then stays `pending` until a `durable:work` pod's next poll picks it up. `durable:work` drives through that poll whatever `drive` says, so one config file serves both kinds of pod. What still executes on a `drive: false` pod is a resume it is asked for directly — an `engine.signal` or webhook it handles, a compensating cancel — under the run's lease, like on any instance. `drive: false` together with `worker: { embedded: true }` is a contradiction and throws at boot, and an explicit `runDispatcher` still wins over it. `topology: 'control-plane'` never drives in-process either, and also stops serving `app/steps` in that process.
+A started run then stays `pending` until a `durable:work` pod picks it up: at once when the control plane's `enqueued` nudge or the Postgres wake bus ([push wakeups](#push-wakeups)) reaches it, else on its next poll. `durable:work` drives through that poll whatever `drive` says, so one config file serves both kinds of pod. What still executes on a `drive: false` pod is a resume it is asked for directly — an `engine.signal` or webhook it handles, a compensating cancel — under the run's lease, like on any instance. `drive: false` together with `worker: { embedded: true }` is a contradiction and throws at boot, and an explicit `runDispatcher` still wins over it. `topology: 'control-plane'` never drives in-process either, and also stops serving `app/steps` in that process.
+
+### Push wakeups
+
+Since 2.0 an instance learns about new work without waiting for its next poll. It works on two levels:
+
+- **Timer wakes, every dialect.** A turn that suspends on a timer due within the next 5 minutes (`ctx.sleep`, a step retry, a deadline) arms an in-process wake on the instance that wrote it. At the due time the run is resumed there, or handed to the transport's run queue when there is one. The lease still decides who runs it, so a wake that finds the run already taken, or not yet due, just parks again. A timer further out, or one whose process died, is found by the timer poll as before. The window is the engine option `timerWakeHorizonMs` (default `300000`; `0` turns timer wakes off), and an engine built with a custom `clock` never arms them. `drain()` disarms them all.
+- **Cross-process starts.** With a control plane configured, its `enqueued` message already wakes idle worker loops (as in 1.x). Without one, a Postgres store opens a `LISTEN/NOTIFY` channel (`durable_wake`, or `durable_wake_<schema>` with a [`schema`](/docs/durable/stores/lucid)): a start this process will not run itself is published with `pg_notify`, and the notification wakes the idle loop at once. MySQL and SQLite have no `LISTEN`, so without Redis they keep finding such runs on the poll.
+
+A notification is a hint, never the source of truth. A lost one costs latency until the poll finds the work, and a duplicate costs one idle tick, since every pickup takes the run's lease. The listening connection reconnects with backoff and, after each reconnect, tells the engine to look for work once.
+
+What it costs on Postgres:
+
+- **One extra connection per long-running process** (web or worker), held outside the Lucid pool. Budget it in `max_connections` and in your pooler. One-off `ace` commands only publish and open no listening connection.
+- **`LISTEN` needs a session.** It does not work through PgBouncer in transaction or statement mode. Behind such a pooler, point the store's connection at Postgres directly (or at a session-mode pool), or turn the listener off.
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  wakeups: 'poll', // no LISTEN connection; other instances find new runs on their next poll (the 1.x behaviour)
+})
+```
+
+`wakeups: 'poll'` only removes the cross-process channel. Timer wakes stay on (set `timerWakeHorizonMs: 0` on an engine you build yourself to turn them off too), and the poll stays the backstop either way. With a wake channel present, the embedded worker's idle backoff can grow to 30 seconds (see [`maxIdleIntervalMs`](/docs/durable/authoring/scheduling#running-the-loop-in-the-web-process)), so a start whose hint was lost, or a timer armed by a process that crashed, is found within that bound.
 
 ## 3. Crash recovery is a lease
 
