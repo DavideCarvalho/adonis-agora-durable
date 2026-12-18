@@ -2024,18 +2024,6 @@ export class WorkflowEngine {
     }
     await this.localRuns.submit(runId, async () => {
       try {
-        // Lease, start and read the run in one statement (`beginTurn`) when no turn of it is in
-        // flight here: the turn starts from that read (see `claimedRuns`). Ported from the 1.x
-        // optimization branch (run-queue pickup, one statement instead of read + lock + re-read).
-        const begin = !(this.lockedForTurn.has(runId) || this.executionLeases.has(runId));
-        if (begin && !this.draining) {
-          const nowMs = this.clock();
-          const leased = await this.beginTurnFor(runId, FINISHED_STATUSES);
-          if (leased) {
-            await this.resumeQueuedTurn(leased, nowMs);
-            return;
-          }
-        }
         const current = await this.store.getRun(runId);
         if (!current || isTerminalRun(current.status)) return;
         if (this.draining) {
@@ -2047,34 +2035,6 @@ export class WorkflowEngine {
         console.error(`[adonis-durable] could not run dispatched run ${runId}:`, error);
       }
     });
-  }
-
-  /**
-   * Run the turn of a run this instance just leased and read with {@link beginTurnFor}: the turn
-   * re-enters that lease and starts from that read (see `claimedRuns`); a turn that never starts
-   * gives the lease back.
-   */
-  private async resumeQueuedTurn(run: WorkflowRun, nowMs: number): Promise<void> {
-    this.lockedForTurn.add(run.id);
-    this.claimedRuns.set(run.id, run);
-    try {
-      await this.resumeImplicit(run.id);
-    } catch (err) {
-      if (err instanceof NamespaceMismatch) return;
-      if (err instanceof WorkflowNotRegistered) {
-        const settled = await this.settleUnregistered(run, nowMs);
-        if (settled !== undefined) return;
-      }
-      throw err;
-    } finally {
-      if (this.claimedRuns.get(run.id) === run) this.claimedRuns.delete(run.id);
-      this.turnHistory.delete(run.id);
-      this.turnStarted.delete(run.id);
-      // Still marked: the turn never started, so the lease taken above goes back.
-      if (this.lockedForTurn.delete(run.id)) {
-        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
-      }
-    }
   }
 
   /**
