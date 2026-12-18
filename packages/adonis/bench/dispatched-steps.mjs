@@ -158,6 +158,11 @@ if (role === '--worker') {
   const ws = await Promise.all(Array.from({ length: workers }, () => spawn('--worker')));
   const es = await Promise.all(Array.from({ length: engines }, () => spawn('--engine')));
   for (const w of ws) w.send('go');
+  // Redis commands the whole cluster sends during the run (engines and workers, Lua-internal calls
+  // included), from the server's own counters.
+  const statsRedis =
+    TRANSPORT === 'db' ? undefined : (await createBullMQDeps(REDIS_URL)).makeRedis();
+  await statsRedis?.config('RESETSTAT');
   const t0 = performance.now();
   let ids;
   if (scenario === 'throughput') {
@@ -195,6 +200,12 @@ if (role === '--worker') {
     await new Promise((res) => setTimeout(res, 20));
   }
   const ms = performance.now() - t0;
+  let redisCalls = 0;
+  if (statsRedis) {
+    const stats = await statsRedis.info('commandstats');
+    for (const m of stats.matchAll(/calls=(\d+)/g)) redisCalls += Number(m[1]);
+    await statsRedis.quit();
+  }
   const reports = await Promise.all(
     es.map(
       (e) =>
@@ -219,6 +230,7 @@ if (role === '--worker') {
   const out = {
     sqlPerStep: Number((sum('statements') / steps).toFixed(2)),
     stickyHitPct: Number(((100 * sum('hits')) / steps).toFixed(1)),
+    ...(statsRedis ? { redisCmdsPerStep: Number((redisCalls / steps).toFixed(2)) } : {}),
     engineCpuMsPerWf: Number((sum('cpuMs') / (scenario === 'throughput' ? WF : 1)).toFixed(2)),
     ...(TRANSPORT === 'db'
       ? {

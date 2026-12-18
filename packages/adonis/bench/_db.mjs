@@ -1,7 +1,7 @@
 /**
  * The benches' database, on any dialect the Lucid store supports: `BENCH_DB=postgres` (default,
  * `DURABLE_PG_URL`), `mysql` (`DURABLE_MYSQL_URL`, `mysql://user:password@host:port`) or `sqlite`
- * (a `better-sqlite3` file under the OS temp dir; one connection per process).
+ * (a `better-sqlite3` file under BENCH_SQLITE_DIR, default the OS temp dir; one connection per process).
  *
  * Statements are counted on the Knex client's `query` event, which every dialect emits for every
  * statement (the Postgres hot path announces its constant SQL there too), transaction BEGIN/COMMIT
@@ -43,7 +43,7 @@ export async function openDb(name, pool = 10) {
   } else if (DIALECT === 'sqlite') {
     connection = {
       client: 'better-sqlite3',
-      connection: { filename: join(tmpdir(), `${name}.sqlite3`) },
+      connection: { filename: join(process.env.BENCH_SQLITE_DIR ?? tmpdir(), `${name}.sqlite3`) },
       useNullAsDefault: true,
       pool: { min: 1, max: 1 },
     };
@@ -67,7 +67,9 @@ export async function resetDb(name) {
   if (DIALECT === 'sqlite') {
     const { rm } = await import('node:fs/promises');
     for (const suffix of ['', '-wal', '-shm']) {
-      await rm(join(tmpdir(), `${name}.sqlite3${suffix}`), { force: true });
+      await rm(join(process.env.BENCH_SQLITE_DIR ?? tmpdir(), `${name}.sqlite3${suffix}`), {
+        force: true,
+      });
     }
     return;
   }
