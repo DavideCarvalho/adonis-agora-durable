@@ -213,7 +213,7 @@ export default defineConfig({
 })
 ```
 
-`node ace durable:work` is not affected: its `--max-idle-interval` flag still defaults to `5000`.
+`node ace durable:work` follows the same default when `--max-idle-interval` is not passed. To keep the 1.x ceiling there, pass `--max-idle-interval=5000`.
 
 ## Smaller behaviour changes
 
@@ -468,7 +468,7 @@ next tick; with one they get the control plane's nudge, which these benches did 
 
 An idle Postgres worker with push wakeups and the 30 s idle ceiling dropped from 316 to 29.5 SQL
 statements per minute (steady state over 2 minutes). On MySQL and SQLite without Redis the idle cost
-is unchanged, and `node ace durable:work`, whose idle ceiling stays at 5 s, polls more often than that.
+is unchanged.
 
 Dispatched steps gain in SQL and engine CPU but not in step-to-step latency: their cost sits in the
 broker (about 95 Redis commands per step, mostly inside BullMQ's Lua scripts), which 2.0 leaves

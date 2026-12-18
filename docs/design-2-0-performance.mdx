@@ -182,8 +182,8 @@ configured.
 A notification is a hint, never the source of truth. A lost one costs latency until the poll finds
 the work; a duplicated one costs one idle tick, because every pickup takes the run's lease. Tests
 drop and duplicate hints on purpose (`test/engine/push-wakeups.spec.ts`). With a push channel
-present the idle worker loop's backoff ceiling defaults to 30 s (was 5 s; `node ace durable:work` keeps
-its `--max-idle-interval` flag default of 5 s): polling stays as the backstop for crashed instances and
+present the idle worker loop's backoff ceiling defaults to 30 s (was 5 s; `node ace durable:work` too, unless
+`--max-idle-interval` is passed): polling stays as the backstop for crashed instances and
 lost hints, not as the wake path.
 
 ## Measured outcome
