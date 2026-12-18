@@ -17,7 +17,14 @@ describe.skipIf(!url)('Postgres wake bus (LISTEN/NOTIFY)', () => {
   it('delivers a publish, tells a reconnect, and keeps delivering after the connection drops', async () => {
     const db = await makeIsolatedPostgresDb(url as string);
     const schema = `wake_${process.pid}`;
-    const bus = createPgWakeBus(db, { schema, reconnectMinMs: 20, reconnectMaxMs: 100 });
+    const events: string[] = [];
+    const bus = createPgWakeBus(db, {
+      schema,
+      reconnectMinMs: 20,
+      reconnectMaxMs: 100,
+      onError: () => events.push('error'),
+      onConnect: () => events.push('connect'),
+    });
     try {
       expect(bus).toBeDefined();
       const seen: Array<string | undefined> = [];
@@ -37,6 +44,10 @@ describe.skipIf(!url)('Postgres wake bus (LISTEN/NOTIFY)', () => {
       await until(() => seen.includes(undefined));
       await bus?.publish('r2');
       await until(() => seen.includes('r2'));
+      // The drop is reported, then the reconnect.
+      expect(events[0]).toBe('connect');
+      expect(events.indexOf('error')).toBeGreaterThan(0);
+      expect(events.lastIndexOf('connect')).toBeGreaterThan(events.indexOf('error'));
     } finally {
       await bus?.close();
       await db.manager.closeAll();

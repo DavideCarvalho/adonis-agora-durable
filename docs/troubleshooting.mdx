@@ -286,7 +286,7 @@ A bounded wait takes **two** logical positions (the deadline and the wait), so a
 
 **Symptom:** after upgrading to 2.0, Postgres counts one more connection per pod (or refuses new ones with `too many connections`), or, behind PgBouncer, a run started by another process still waits for the worker's next poll.
 
-**Cause:** with the default `wakeups: 'push'` and no control plane, each long-running process holds one extra connection that runs `LISTEN`, outside the Lucid pool. `LISTEN` needs a session, so PgBouncer in transaction or statement mode cannot carry it: the hints never arrive, and only the poll finds the work. The listener reconnects on its own and reports nothing to the logs.
+**Cause:** with the default `wakeups: 'push'` and no control plane, each long-running process holds one extra connection that runs `LISTEN`, outside the Lucid pool. `LISTEN` needs a session, so PgBouncer in transaction or statement mode cannot carry it: the hints never arrive, and only the poll finds the work. The listener reconnects on its own. Since 2.0 a failed or dropped listener connection is logged once as an error (`durable: the push wake listener (its Postgres LISTEN connection) is down and reconnecting…`, with the driver's reason), not once per retry, and its recovery as `durable: the push wake listener is back`. Behind PgBouncer in transaction mode the `LISTEN` itself can succeed, so nothing is logged while the hints still never arrive: check the pooling mode.
 
 **Fix:** budget one extra connection per web and worker process, point the store's connection at Postgres directly (or at a session-mode pool), or set `wakeups: 'poll'` to go back to finding cross-process starts on the poll. See [Push wakeups](/docs/durable/production#push-wakeups).
 

@@ -32,8 +32,45 @@ export interface PgWakeBusOptions {
    * process (an ace command) that enqueues must not hold a connection that keeps it from exiting.
    */
   listen?: boolean;
-  /** Told about a listener connection error (it reconnects on its own). */
+  /**
+   * Told about a listener connection error, or the connection ending, after which it reconnects on
+   * its own. Called again on every failed reconnect attempt.
+   */
   onError?: (error: unknown) => void;
+  /** Told each time the listener connection is up and `LISTEN`ing, the first time included. */
+  onConnect?: () => void;
+}
+
+/** The logger {@link wakeBusLogHooks} reports through. */
+export interface WakeBusLogger {
+  info(message: string): void;
+  error(message: string): void;
+}
+
+/**
+ * `onError` / `onConnect` hooks that report a listener outage to a logger once, not once per
+ * reconnect attempt: the first failure is logged as an error, the repeats are not, and the next
+ * successful connect logs that the listener is back. A first connect that succeeds logs nothing.
+ */
+export function wakeBusLogHooks(
+  logger: WakeBusLogger,
+): Required<Pick<PgWakeBusOptions, 'onError' | 'onConnect'>> {
+  let failing = false;
+  return {
+    onError(error) {
+      if (failing) return;
+      failing = true;
+      const reason = error instanceof Error ? error.message : String(error);
+      logger.error(
+        `durable: the push wake listener (its Postgres LISTEN connection) is down and reconnecting; until it is back, work started on other instances is found by the poll: ${reason}`,
+      );
+    },
+    onConnect() {
+      if (!failing) return;
+      failing = false;
+      logger.info('durable: the push wake listener is back');
+    },
+  };
 }
 
 /** The `LISTEN` channel of a schema: `durable_wake` or `durable_wake_<schema>`, ≤ 63 chars. */
@@ -90,7 +127,7 @@ export function createPgWakeBus(db: Database, options: PgWakeBusOptions = {}): W
     client = undefined;
     c.removeAllListeners();
     c.end().catch(() => undefined);
-    if (error) options.onError?.(error);
+    options.onError?.(error ?? new Error('the LISTEN connection ended'));
     scheduleReconnect();
   };
   const connect = (): Promise<void> => {
@@ -111,6 +148,7 @@ export function createPgWakeBus(db: Database, options: PgWakeBusOptions = {}): W
         }
         client = c;
         delay = minMs;
+        options.onConnect?.();
         // Whatever was published while no connection listened is gone: look for work once.
         tell(undefined);
       } catch (error) {

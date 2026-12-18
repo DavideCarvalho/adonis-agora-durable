@@ -194,7 +194,7 @@ MySQL and SQLite have no `LISTEN`. They get the timer wakes, and use the Redis c
 cross-process starts when one is configured. Without one they keep polling as in 1.x. See
 [Push wakeups](/docs/durable/production#push-wakeups).
 
-New exports: the `WakeBus` interface, `createPgWakeBus`, `wakeChannel`, `LucidStateStore.createWakeBus()`
+New exports: the `WakeBus` interface, `createPgWakeBus` (with `onError` / `onConnect` hooks), `wakeBusLogHooks`, `wakeChannel`, `LucidStateStore.createWakeBus()`
 and `DEFAULT_TIMER_WAKE_HORIZON_MS`, plus the engine options `wakeBus` (the provider builds it) and
 `timerWakeHorizonMs`.
 
