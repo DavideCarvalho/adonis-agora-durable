@@ -92,9 +92,10 @@ function engineWith(controlPlane: ControlPlane | undefined, store = new InMemory
 describe('worker loop idle backoff', () => {
   it('doubles the wait after each idle tick up to maxIdleIntervalMs', async () => {
     const run = loop(engineWith(new FakeControlPlane()));
-    await run.untilWaits(5);
-    expect(run.waits.slice(0, 5)).toEqual([2_000, 4_000, 5_000, 5_000, 5_000]);
-    expect(DEFAULT_MAX_IDLE_INTERVAL_MS).toBe(5_000);
+    await run.untilWaits(6);
+    // 2.0: with push wakeups the idle poll is a safety net, at most every 30 s (1.x: 5 s).
+    expect(run.waits.slice(0, 6)).toEqual([2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    expect(DEFAULT_MAX_IDLE_INTERVAL_MS).toBe(30_000);
   });
 
   it('keeps the fixed tick when the engine cannot be woken for new runs', async () => {

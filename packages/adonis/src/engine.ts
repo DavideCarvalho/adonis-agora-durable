@@ -8312,6 +8312,16 @@ export class WorkflowEngine {
       () => {
         this.timerWakes.delete(runId);
         if (this.draining) return;
+        // Through the run queue when there is one (every run this engine would execute goes there);
+        // otherwise resumed here.
+        if (this.runQueue) {
+          this.trackEffect(
+            Promise.resolve(this.dispatchRun(runId, 'wake', { lookup: true })).catch(
+              () => undefined,
+            ),
+          );
+          return;
+        }
         this.trackEffect(
           this.resumeImplicit(runId).then(
             () => undefined,
