@@ -667,6 +667,24 @@ const PARENT_NOTIFY_BACKOFF_MS = 250;
 
 /** What a lifecycle publish's run lease owner carries: `<instanceId>#lifecycle#<uuid>`. */
 const LIFECYCLE_LEASE_MARK = '#lifecycle#';
+
+/**
+ * When a local step's `running` checkpoint is written (see {@link WorkflowEngineDeps.trackStepStart}):
+ * before the body (`true`), never (`false`), or once the body has run for `afterMs`.
+ */
+export type TrackStepStart = boolean | { afterMs: number };
+
+function normalizeTrackStepStart(value: TrackStepStart | undefined): boolean | { afterMs: number } {
+  if (value === undefined) return true;
+  if (typeof value === 'boolean') return value;
+  const afterMs = Number(value.afterMs);
+  if (!Number.isFinite(afterMs) || afterMs < 0) {
+    throw new TypeError(
+      `trackStepStart.afterMs must be a non-negative number, got ${value.afterMs}`,
+    );
+  }
+  return afterMs === 0 ? true : { afterMs };
+}
 /** Default of {@link WorkflowEngineDeps.timerWakeHorizonMs}: timers due within 5 minutes. */
 export const DEFAULT_TIMER_WAKE_HORIZON_MS = 5 * 60_000;
 /** Bound of `WorkflowEngine.unresolvedSettles` (entries of writes that did not apply never leave). */
@@ -1097,11 +1115,17 @@ export interface WorkflowEngineDeps {
    * Persist a `running` checkpoint when a local step's body begins, so an in-flight step shows up
    * in the dashboard (and a fresh page load / REST query) the moment it starts — not only once it
    * completes. The `step.started` lifecycle event is emitted either way (the live SSE view always
-   * sees the start); this flag only controls the extra checkpoint write. Default `true`. Set
-   * `false` on hot paths with many short local steps to halve their checkpoint writes — you keep
-   * the live event but lose reload-survivable in-flight visibility.
+   * sees the start); this flag only controls the extra checkpoint write.
+   *
+   * - `true` (default): write it before the body starts, on every step.
+   * - `{ afterMs }`: write it only once the body has been running for `afterMs` (as an
+   *   insert-if-absent, so it never overwrites the settled row). A step that finishes sooner writes
+   *   one checkpoint (`completed`), not two; a slow one still shows as `running` after `afterMs`.
+   *   `afterMs: 0` is the same as `true`.
+   * - `false`: never write it — you keep the live event but lose reload-survivable in-flight
+   *   visibility.
    */
-  trackStepStart?: boolean | undefined;
+  trackStepStart?: TrackStepStart | undefined;
   /**
    * Where a freshly-`start`ed run executes (see {@link RunDispatcher}). Defaults to in-process: the
    * run executes on this instance asynchronously (a microtask), so `start` returns without blocking.
@@ -1294,7 +1318,15 @@ export class WorkflowEngine {
   readonly #notifiedStalled = new Map<string, number>();
   #lastStalledSweepAt = Number.NEGATIVE_INFINITY;
   /** Persist a `running` checkpoint at the start of a local step body (see {@link WorkflowEngineDeps.trackStepStart}). */
-  private readonly trackStepStart: boolean;
+  private readonly trackStepStart: boolean | { afterMs: number };
+  /** Deferred `running` markers of local steps in flight, by run then seq (see {@link startStep}). */
+  private readonly runningMarkers = new Map<
+    string,
+    Map<
+      number,
+      { timer: ReturnType<typeof setTimeout> | undefined; write: Promise<unknown> | undefined }
+    >
+  >();
   /** Where a freshly-started run executes — in-process by default (see {@link RunDispatcher}). */
   private readonly runDispatcher: RunDispatcher;
   /**
@@ -1607,7 +1639,7 @@ export class WorkflowEngine {
       { namespace: this.namespace, clock: this.clock },
     );
     this.stalledAfterMs = Math.max(60_000, deps.stalledAfterMs ?? 900_000);
-    this.trackStepStart = deps.trackStepStart ?? true;
+    this.trackStepStart = normalizeTrackStepStart(deps.trackStepStart);
     // Default: execute the run on this instance, asynchronously, so `start` never blocks on the body.
     // A failed pickup is reported, never thrown (the run stays `pending`, or leased until its lease
     // lapses, for a `runPending` poll or recovery to retry); run failures themselves are handled
@@ -7612,8 +7644,9 @@ export class WorkflowEngine {
    * fires regardless — the live SSE view sees the start even with persistence off.
    */
   private async startStep(step: StepRecord): Promise<void> {
-    if (this.trackStepStart) {
-      await this.store.saveCheckpoint(
+    const mode = this.trackStepStart;
+    if (mode !== false) {
+      const marker = (): StepCheckpoint =>
         stepCheckpoint({
           runId: step.runId,
           seq: step.seq,
@@ -7627,8 +7660,34 @@ export class WorkflowEngine {
           enqueuedAt: step.enqueuedAt,
           startedAt: step.startedAt,
           finishedAt: step.startedAt, // placeholder until the body settles
-        }),
-      );
+        });
+      if (mode === true) {
+        await this.store.saveCheckpoint(marker());
+      } else {
+        // Deferred: written only when the body is still running after `afterMs`, as an
+        // insert-if-absent, so a marker whose timer fires late never overwrites the settled row; the
+        // settle waits for an in-flight marker write first.
+        const entry: {
+          timer: ReturnType<typeof setTimeout> | undefined;
+          write: Promise<unknown> | undefined;
+        } = { timer: undefined, write: undefined };
+        entry.timer = setTimeout(() => {
+          entry.timer = undefined;
+          const cp = marker();
+          entry.write = (
+            this.store.insertCheckpointIfAbsent
+              ? this.store.insertCheckpointIfAbsent(cp)
+              : this.store.saveCheckpoint(cp)
+          ).catch(() => undefined);
+        }, mode.afterMs);
+        (entry.timer as { unref?: () => void }).unref?.();
+        let markers = this.runningMarkers.get(step.runId);
+        if (!markers) {
+          markers = new Map();
+          this.runningMarkers.set(step.runId, markers);
+        }
+        markers.set(step.seq, entry);
+      }
     }
     this.emit({
       type: 'step.started',
@@ -7639,8 +7698,28 @@ export class WorkflowEngine {
     });
   }
 
+  /** Cancel a local step's deferred `running` marker, or wait for its write if it already began. */
+  private async settleRunningMarker(runId: string, seq: number): Promise<void> {
+    const markers = this.runningMarkers.get(runId);
+    const entry = markers?.get(seq);
+    if (!markers || !entry) return;
+    markers.delete(seq);
+    if (markers.size === 0) this.runningMarkers.delete(runId);
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (entry.write) await entry.write;
+  }
+
+  /** Cancel the deferred markers still scheduled for `runId`: its turn ended without settling them. */
+  private dropRunningMarkers(runId: string): void {
+    const markers = this.runningMarkers.get(runId);
+    if (!markers) return;
+    this.runningMarkers.delete(runId);
+    for (const entry of markers.values()) if (entry.timer !== undefined) clearTimeout(entry.timer);
+  }
+
   /** Checkpoint a finished step and announce it — the two things that must always happen together. */
   private async completeStep(step: StepRecord & { output: unknown }): Promise<void> {
+    await this.settleRunningMarker(step.runId, step.seq);
     await this.store.saveCheckpoint(
       stepCheckpoint({
         runId: step.runId,
@@ -7672,6 +7751,7 @@ export class WorkflowEngine {
 
   /** Checkpoint a step that failed terminally, so the failure point is visible (not just the run). */
   private async failStep(step: StepRecord & { error: StepError }): Promise<void> {
+    await this.settleRunningMarker(step.runId, step.seq);
     await this.store.saveCheckpoint(
       stepCheckpoint({
         runId: step.runId,
@@ -9964,6 +10044,9 @@ export class WorkflowEngine {
       if (cont && this.turnContinuations.get(run.id) === cont) {
         this.turnContinuations.delete(run.id);
       }
+      // A local step this turn left unsettled (a drain, a lost lease) must not write its marker later.
+      // A parked sticky body has no local step in flight: its steps settle before the body parks.
+      this.dropRunningMarkers(run.id);
       let released = true;
       try {
         if (settledSuspended && releasedWithSuspend === true) {

@@ -258,11 +258,12 @@ export interface BaseDurableConfig {
   /**
    * Persist a `running` checkpoint the moment a **local** step's body begins, so an in-flight step is
    * visible in the dashboard and the REST/CLI listings before it finishes — not only once it settles.
-   * Default `true`. Set `false` on hot paths with many short local steps to halve their checkpoint
-   * writes; the live `step.started` event still fires either way, so you only lose the visibility that
-   * survives a page reload.
+   * Default `true`. `{ afterMs }` writes it only for a body still running after `afterMs` (a faster
+   * step writes one checkpoint instead of two, a slow one still shows as running). Set `false` on hot
+   * paths with many short local steps to halve their checkpoint writes; the live `step.started` event
+   * still fires either way, so you only lose the visibility that survives a page reload.
    */
-  trackStepStart?: boolean;
+  trackStepStart?: boolean | { afterMs: number };
   /**
    * How an instance learns about work another instance created. `'poll'` (default, as before): other
    * instances find it on their next poll (or through the control plane's `enqueued` message when one
