@@ -463,6 +463,9 @@ export default class DurableProvider {
         // Engine tuning; the engine guards the values (non-finite/out-of-range → its default).
         ...(config.reconcileMs !== undefined ? { reconcileMs: config.reconcileMs } : {}),
         ...(config.blockedPollMs !== undefined ? { blockedPollMs: config.blockedPollMs } : {}),
+        ...(config.timerWakeHorizonMs !== undefined
+          ? { timerWakeHorizonMs: config.timerWakeHorizonMs }
+          : {}),
         // Where a freshly-started run executes: explicit config wins; else `control-plane` and a
         // `drive: false` process leave it pending for a driving instance's poll (no inline execution),
         // and `standalone` uses the engine's in-process default.
