@@ -666,6 +666,8 @@ const PARENT_NOTIFY_BACKOFF_MS = 250;
 
 /** What a lifecycle publish's run lease owner carries: `<instanceId>#lifecycle#<uuid>`. */
 const LIFECYCLE_LEASE_MARK = '#lifecycle#';
+/** Bound of `WorkflowEngine.unresolvedSettles` (entries of writes that did not apply never leave). */
+const UNRESOLVED_SETTLES_MAX = 10_000;
 
 /** How often, at most, and how many times a wake dropped on a held lease looks again (see `recheckAfterLease`). */
 const LEASE_RECHECK_MAX_MS = 2_000;
@@ -1944,6 +1946,20 @@ export class WorkflowEngine {
           return;
         }
         if (lockAndGet) {
+          // Held by a lifecycle publish of the run's previous ending (a retry landing right after
+          // its settle): wait for it to let go, as a turn does, then run from a read under the lease.
+          if (current.lockedBy?.includes(LIFECYCLE_LEASE_MARK)) {
+            const nowMs = this.clock();
+            if (await this.lockRunPastLifecyclePublish(runId, nowMs)) {
+              const leased = await this.store.getRun(runId);
+              if (leased) {
+                await this.resumeLocked(leased, nowMs, handBack);
+                return;
+              }
+              await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
+              return;
+            }
+          }
           // The lease is held elsewhere: a wake (not a start) may postdate the holder's snapshot.
           if (current.status !== 'pending') this.trackEffect(this.requestWake(runId, undefined));
           return;
@@ -3127,6 +3143,11 @@ export class WorkflowEngine {
     );
     const unresolved = !this.announcedSubscriptionsSnapshot?.ok;
     if (subscribers.length === 0 && !unresolved) return patch;
+    // Its live publish must resolve it, whatever the fleet read says by then (see publishLifecycle).
+    if (unresolved) {
+      if (this.unresolvedSettles.size >= UNRESOLVED_SETTLES_MAX) this.unresolvedSettles.clear();
+      this.unresolvedSettles.add(run.id);
+    }
     const tags = patch.tags ?? run.tags ?? [];
     let traceparent: string | undefined;
     try {
@@ -3489,10 +3510,11 @@ export class WorkflowEngine {
     const name = lifecycleEventName(event.workflow, kind);
     const snapshot = this.announcedSubscriptionsSnapshot;
     // Without a successful read of the fleet the terminal write left the owed set unresolved, and
-    // this publish resolves it.
+    // this publish resolves it — even when a read completed since and finds nobody subscribed.
+    const unresolvedWrite = this.unresolvedSettles.delete(event.runId);
     if (
+      !unresolvedWrite &&
       snapshot?.ok &&
-      !this.unresolvedSettles.has(event.runId) &&
       this.localSubscribers(name).length === 0 &&
       !snapshot.byEvent.get(name)?.size
     ) {
@@ -3525,7 +3547,17 @@ export class WorkflowEngine {
     let delayMs = 10;
     for (;;) {
       const held = await this.store.getRun(runId);
-      if (!held?.lockedBy?.includes(LIFECYCLE_LEASE_MARK) || Date.now() >= giveUpAt) return false;
+      if (!held || Date.now() >= giveUpAt) return false;
+      // Let go of between the refused take and this read (a lifecycle publish is short): take it now.
+      const free = held.lockedBy === undefined || (held.lockedUntil ?? 0) <= this.clock();
+      if (free) {
+        const now = this.clock();
+        if (await this.store.tryLockRun(runId, this.instanceId, now + this.leaseMs, now)) {
+          return true;
+        }
+        continue;
+      }
+      if (!held.lockedBy?.includes(LIFECYCLE_LEASE_MARK)) return false;
       await new Promise((r) => setTimeout(r, delayMs));
       delayMs = Math.min(delayMs * 2, 250);
       const now = this.clock();
@@ -5401,7 +5433,7 @@ export class WorkflowEngine {
     if (!registered) throw new WorkflowNotRegistered(run.workflow, run.workflowVersion);
     return this.track(
       runId,
-      this.inRunTenant(run, () => this.execute(run, registered.fn)),
+      this.inRunTenant(run, () => this.execute(run, registered.fn, allowFailed)),
     );
   }
 
@@ -6301,6 +6333,13 @@ export class WorkflowEngine {
       acquired = loaded !== null;
     } else {
       acquired = await this.store.tryLockRun(runId, this.instanceId, nowMs + this.leaseMs, nowMs);
+    }
+    // Held by a lifecycle publish of the settled run (a retry landing right after its settle): wait
+    // for that publish to let go, as a turn does (see lockRunPastLifecyclePublish), then read the run.
+    if (!acquired && (await this.lockRunPastLifecyclePublish(runId, this.clock()))) {
+      loaded = await this.store.getRun(runId);
+      acquired = loaded !== null;
+      if (!loaded) await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
     }
     if (!acquired) {
       // A wake (not a start) that lost the lease race may postdate the holder's snapshot.
@@ -7807,7 +7846,7 @@ export class WorkflowEngine {
     return engineInternal.run(false, () => tenancy.run(tenant, fn));
   }
 
-  private async execute(run: WorkflowRun, fn: WorkflowFn): Promise<RunResult> {
+  private async execute(run: WorkflowRun, fn: WorkflowFn, allowFailed = false): Promise<RunResult> {
     const registered = this.workflows.get(versionKey(run.workflow, run.workflowVersion));
     // Hold the lease for the WHOLE execution — whatever path got us here (leased sweep, a signal, a
     // remote result, a dashboard action). The leased sweeps already own it; the event-driven paths
@@ -7828,12 +7867,33 @@ export class WorkflowEngine {
       (lockedForTurn || (await this.proveOwnLease(run.id, lockNow)));
     if (!reentered) {
       if (!(await this.lockRunPastLifecyclePublish(run.id, lockNow))) {
-        const stamping = this.draining ? undefined : this.stampWakeRequest(run.id, reason);
+        // Stamped even while draining: the durable request is what keeps a refused wake alive when
+        // this instance goes away right after refusing it (drain waits for the write).
+        const stamping = this.stampWakeRequest(run.id, reason);
         this.trackEffect(this.requestWake(run.id, run.lockedUntil, reason, stamping));
         const refused: RunResult = { runId: run.id, status: run.status };
-        leaseRefused.set(refused, stamping ?? Promise.resolve('failed'));
+        leaseRefused.set(refused, stamping);
         return refused;
       }
+      // `run` was read before this lease: the turn runs on the row as it reads once leased, never on
+      // that earlier read. A run another instance's turn finished in between is reported, not run
+      // again (a failed one is run when this is an explicit retry).
+      const current = await this.store.getRun(run.id);
+      if (
+        !current ||
+        (isTerminalRun(current.status) &&
+          current.status !== run.status &&
+          !(current.status === 'failed' && allowFailed))
+      ) {
+        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+        return {
+          runId: run.id,
+          status: current?.status ?? 'cancelled',
+          output: current?.output,
+          error: current?.error,
+        };
+      }
+      Object.assign(run, current);
     }
     // This turn reads the run's checkpoints after this point, so it sees whatever the wakes that
     // asked for it wrote: their request is served. Cleared before the reasons are read, so a request
@@ -8135,7 +8195,7 @@ export class WorkflowEngine {
         terminalRelease,
       );
       if (!applied) return this.echoCurrentStatus(run.id);
-      this.emitSettled(run.id, patch, {
+      this.emit({
         type: 'run.completed',
         runId: run.id,
         workflow: run.workflow,
@@ -8171,7 +8231,7 @@ export class WorkflowEngine {
         terminalRelease,
       );
       if (!applied) return this.echoCurrentStatus(run.id);
-      this.emitSettled(run.id, patch, {
+      this.emit({
         type: 'run.failed',
         runId: run.id,
         workflow: run.workflow,
@@ -8265,33 +8325,11 @@ export class WorkflowEngine {
   }
 
   /**
-   * Emit a run's terminal event after its terminal write `patch` applied. A write that left the
-   * run's lifecycle owed set unresolved (the fleet's subscriptions were not read yet: the pending
-   * marker and no owed tag) is published even when the subscriptions read since show no subscriber:
-   * that publish is what drops the marker.
+   * Runs whose terminal write left their lifecycle owed set unresolved (see
+   * {@link withLifecycleMarker}): their live publish resolves it whatever the fleet read says by
+   * then. An entry whose write did not apply is dropped by the run's next terminal event, and the
+   * set is bounded.
    */
-  private emitSettled(
-    runId: string,
-    patch: Partial<WorkflowRun>,
-    event: Omit<EngineEvent, 'at'>,
-  ): void {
-    const tags = patch.tags;
-    const unresolved =
-      tags?.includes(LIFECYCLE_PENDING_TAG) === true &&
-      !tags.some((t) => t.startsWith(LIFECYCLE_OWED_TAG_PREFIX));
-    if (!unresolved) {
-      this.emit(event);
-      return;
-    }
-    this.unresolvedSettles.add(runId);
-    try {
-      this.emit(event);
-    } finally {
-      this.unresolvedSettles.delete(runId);
-    }
-  }
-
-  /** Runs whose terminal event is being emitted right now with an unresolved owed set. */
   private readonly unresolvedSettles = new Set<string>();
 
   /**
