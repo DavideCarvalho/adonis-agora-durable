@@ -187,3 +187,63 @@ microtasks, module loading).
 In this run `sqlPerWf` went from 43.9 to 13.2. The engine's own code now makes up a larger share of a
 smaller total, because the query builder all but leaves the hot path. CPU per workflow is in the
 throughput table (6.4 ms → 2.7 ms).
+
+## Push wakeups (`bench/wakeups.mjs`, HEAD `5e08cc67` + the run-queue fix)
+
+One process, two engines on one store: a **producer** that does not run its own starts (a custom
+`runDispatcher`, like a web pod) and a **worker** driven by a real `runWorkerLoop` with the embedded
+worker's defaults (1 s tick, idle backoff where the engine can be woken). 2.0 wires the store's wake
+bus as the provider does (Postgres only; MySQL/SQLite have none without a Redis control plane, which
+is not configured here on either build). 20 runs per scenario, one at a time; `idle` runs the loop
+with nothing to do for 15 s. 5 interleaved rounds per build, `taskset -c 4-7`, median (min–max):
+
+- `sleep`: `ctx.sleep(50ms)`; latency = completion − the timer's due time.
+- `pickup`: the producer starts a run, the worker must notice it; latency = start → completed.
+- `signal`: the producer signals a waiting run; latency = signal → completed (already push in 1.7).
+
+| Dialect | Scenario | Build | push | p50 ms | p99 ms | idle SQL/min | idle CPU ms/min |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| pg | sleep | 1.7 (master) | no | 965 (964–967) | 976 (969–1012) | — | — |
+| pg | sleep | 2.0 | yes | 11.2 (10.9–16.3) | 21.5 (18.6–47.4) | — | — |
+| pg | pickup | 1.7 (master) | no | 867 (866–868) | 878 (873–887) | — | — |
+| pg | pickup | 2.0 | yes | 11.9 (11.4–12.4) | 33.5 (18.8–38.8) | — | — |
+| pg | signal | 1.7 (master) | no | 9.0 (8.7–9.7) | 18.6 (14.7–27.7) | — | — |
+| pg | signal | 2.0 | yes | 8.5 (7.3–8.6) | 14.3 (10.6–29.4) | — | — |
+| pg | idle | 1.7 (master) | no | — | — | 316 (316–316) | 319 (290–398) |
+| pg | idle | 2.0 | yes | — | — | 124 (124–124) | 111 (102–131) |
+| mysql | sleep | 1.7 (master) | no | 974 (973–975) | 986 (982–996) | — | — |
+| mysql | sleep | 2.0 | no | 23.7 (21.8–24.4) | 34.3 (31.4–66.2) | — | — |
+| mysql | pickup | 1.7 (master) | no | 876 (873–878) | 884 (882–980) | — | — |
+| mysql | pickup | 2.0 | no | 870 (868–871) | 880 (874–903) | — | — |
+| mysql | signal | 1.7 (master) | no | 18.6 (17.1–20.9) | 23.9 (22.5–65.9) | — | — |
+| mysql | signal | 2.0 | no | 15.2 (13.5–16.6) | 25.2 (16.0–38.0) | — | — |
+| mysql | idle | 1.7 (master) | no | — | — | 436 (436–436) | 345 (328–354) |
+| mysql | idle | 2.0 | no | — | — | 436 (436–436) | 327 (319–345) |
+| sqlite | sleep | 1.7 (master) | no | 954 (953–954) | 955 (954–972) | — | — |
+| sqlite | sleep | 2.0 | no | 3.3 (2.9–3.6) | 8.9 (7.1–9.5) | — | — |
+| sqlite | pickup | 1.7 (master) | no | 852 (852–853) | 855 (853–861) | — | — |
+| sqlite | pickup | 2.0 | no | 852 (852–852) | 854 (853–856) | — | — |
+| sqlite | signal | 1.7 (master) | no | 1.4 (1.2–1.8) | 4.5 (4.1–5.5) | — | — |
+| sqlite | signal | 2.0 | no | 0.7 (0.6–0.8) | 2.9 (2.4–3.8) | — | — |
+| sqlite | idle | 1.7 (master) | no | — | — | 316 (316–316) | 316 (203–350) |
+| sqlite | idle | 2.0 | no | — | — | 316 (316–316) | 305 (201–331) |
+
+The 15 s `idle` window includes the backoff ramp (2, 4, 8 s… waits). Steady state, measured
+separately over 2 minutes (2 rounds per build, Postgres):
+
+| Build | push | idle SQL / min | idle CPU ms / min |
+| --- | --- | --- | --- |
+| 1.7 (master) | no | 316.5, 316.5 | 295, 297 |
+| 2.0 | yes (LISTEN/NOTIFY) | 29.5, 29.5 | 52.5, 62.9 |
+
+Reading:
+- Timer wakes come from the writing instance's in-process wake on every dialect: a sleep resumes
+  within ~3–24 ms of its due time instead of on the next 1 s tick (Postgres 965 → 11 ms,
+  MySQL 974 → 24 ms, SQLite 954 → 3 ms).
+- A run started by another process is picked up through the wake bus on Postgres (867 → 12 ms).
+  MySQL and SQLite have no `LISTEN`: without a Redis control plane they still find it on the next
+  tick (unchanged, ~850–880 ms), and their idle loop keeps its fixed 1 s tick (unchanged idle cost).
+  With a control plane configured, 1.7 already nudged idle workers (`enqueued`) on every dialect; 2.0
+  keeps that path.
+- Signal delivery was already push in 1.7 (the signalling process resumes the run); the small gain
+  is the 2.0 turn path.

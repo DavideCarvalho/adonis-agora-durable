@@ -109,6 +109,30 @@ Nothing here is released or versioned.
   it* — true for every engine path; a custom integration that writes checkpoints for arbitrary new
   seqs of a live run while a turn runs (unsupported in 1.x too) would be missed by that turn.
 
+### 1.3b Push wakeups (new defaults, new infra)
+
+- **Extra Postgres connection per process (default on).** On a Postgres store with no control plane,
+  every long-running process (web, worker) opens one dedicated connection that holds `LISTEN
+  durable_wake[_<schema>]`, outside the pool. Size `max_connections` and poolers for it. It does not
+  work through PgBouncer in transaction or statement mode (`LISTEN` needs session mode or a direct
+  connection); in that case set `wakeups: 'poll'` or point the store at a direct connection. One-off
+  `ace` processes only publish (no listening connection).
+- **New config option `wakeups: 'push' | 'poll'`** (default `'push'`). `'poll'` restores 1.x: no
+  `LISTEN` connection, and other instances find cross-process starts on their next poll.
+- **New engine options:** `wakeBus` (a `WakeBus`; the provider builds it) and `timerWakeHorizonMs`
+  (default 5 min; `0` turns the in-process timer wakes off). New exported `WakeBus` interface,
+  `createPgWakeBus`, `wakeChannel`, `LucidStateStore.createWakeBus()`, `DEFAULT_TIMER_WAKE_HORIZON_MS`.
+- **Worker loop idle default.** `maxIdleIntervalMs` defaults to 30 s (was 5 s). It only applies
+  when the engine can be woken (a run queue, a control plane, or now a wake bus). Without push the
+  loop still ticks at `intervalMs`. Consequence: a run whose timer was armed by an instance that then
+  crashed, or a start whose hint was lost, is found by the poll within 30 s at worst (was 5 s).
+  Lower `worker.maxIdleIntervalMs` to trade idle queries for that worst case.
+- **Behaviour:** a turn that suspends on a timer due within the horizon arms an in-process wake on
+  the writing instance. With a run queue the wake is handed to the queue; otherwise the run is
+  resumed in-process. Not armed when the engine has a custom `clock`. `drain()` disarms all.
+- Rollback: 1.7 does not read `wakeups` (its config type rejects the key at compile time, so remove
+  it), and drops the extra connection.
+
 ### 1.4 Database / dialects
 
 - **Required columns.** 2.0's `beginTurn` names every 2.0 runs/checkpoints column without probing
@@ -128,7 +152,9 @@ Nothing here is released or versioned.
 ### 1.5 Wire protocol / Redis keys / transports
 
 - **Unchanged.** BullMQ/queue/db transport messages, Redis key layout, worker protocol and handshake
-  are byte-for-byte what 1.7 sends. (Measured Redis commands per dispatched step are unchanged,
+  are byte-for-byte what 1.7 sends. New, additive: the Postgres `NOTIFY` channel
+  `durable_wake[_<schema>]` (payload: a run id); 1.7 engines neither send nor listen to it, so a mixed
+  cluster just loses the hint for 1.7-created starts (the poll picks them up). (Measured Redis commands per dispatched step are unchanged,
   ~94–100 including BullMQ's Lua-internal calls.)
 
 ### 1.6 Removed / deprecated options
