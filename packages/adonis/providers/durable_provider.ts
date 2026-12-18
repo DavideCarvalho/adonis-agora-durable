@@ -82,6 +82,7 @@ import { enableRunTraceScope } from '../src/run-trace.js';
 import { resolveSchedules } from '../src/scheduler.js';
 import { setBootedApp } from '../src/services/booted_app.js';
 import { describeStackUse, durableStackUses } from '../src/stack.js';
+import { wakeBusLogHooks } from '../src/stores/lucid-wake-bus.js';
 import { registerControlPlaneWatcher } from '../src/telescope/watcher.js';
 import { contextEngineTenancy, tenancyEnabled } from '../src/tenancy.js';
 import {
@@ -356,13 +357,21 @@ export default class DurableProvider {
       // Push wakeups, opt-in (`wakeups: 'push'`): without a control plane (whose `enqueued` message
       // already does it), a Postgres store carries "there is work" between instances over
       // LISTEN/NOTIFY. A one-off process only publishes. Hints only: the poll stays the backstop.
+      const listen = !(oneOff && config.consumers !== 'always');
+      const wakeStore = store as StateStore & {
+        createWakeBus?: (o?: {
+          listen?: boolean;
+          onError?: (error: unknown) => void;
+          onConnect?: () => void;
+        }) => WakeBus | undefined;
+      };
       const wakeBus =
-        config.wakeups === 'push' && !controlPlane
-          ? (
-              store as StateStore & {
-                createWakeBus?: (o?: { listen?: boolean }) => WakeBus | undefined;
-              }
-            ).createWakeBus?.({ listen: !(oneOff && config.consumers !== 'always') })
+        config.wakeups === 'push' && !controlPlane && wakeStore.createWakeBus
+          ? wakeStore.createWakeBus({
+              listen,
+              // A listener outage is logged once, and its recovery once: the poll covers the gap.
+              ...(listen ? wakeBusLogHooks(await this.#resolveLogger()) : {}),
+            })
           : undefined;
       this.#wakeBus = wakeBus ?? null;
 

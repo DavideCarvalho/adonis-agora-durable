@@ -351,7 +351,7 @@ describe('DurableProvider', () => {
     class BusStore extends InMemoryStateStore {
       asked: Array<{ listen?: boolean } | undefined> = [];
       closed = 0;
-      createWakeBus(o?: { listen?: boolean }) {
+      createWakeBus(o?: { listen?: boolean; onError?: unknown; onConnect?: unknown }) {
         this.asked.push(o);
         return {
           publish: async () => undefined,
@@ -373,7 +373,9 @@ describe('DurableProvider', () => {
     const provider = new DurableProvider(b.app);
     provider.register();
     expect((await b.resolve()).pushWakeups).toBe(true);
-    expect(push.asked).toEqual([{ listen: true }]);
+    expect(push.asked).toEqual([
+      { listen: true, onError: expect.any(Function), onConnect: expect.any(Function) },
+    ]);
     await provider.shutdown();
     expect(push.closed).toBe(1);
   });
