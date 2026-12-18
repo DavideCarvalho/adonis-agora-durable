@@ -1,0 +1,478 @@
+---
+title: Migrating to 2.0
+description: What changes in @adonis-agora/durable 2.0, who has to act, the data migration, rolling deploy and rollback, per-dialect notes, and what custom store authors must implement.
+icon: CircleArrowUp
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+2.0 makes every workflow turn cheaper and wakes runs at their due time instead of on the next poll.
+Your tables, your in-flight runs and the wire protocol stay as they are. Most apps upgrade by running
+one migration and changing nothing else.
+
+What stays the same:
+
+- **Tables, columns and indexes.** 2.0 adds, drops and retypes nothing (`DURABLE_SCHEMA_REVISION` is
+  still 9).
+- **Persisted run history.** A 2.0 engine replays a run that 1.x suspended, and the other way round.
+- **The wire.** BullMQ, `queue` and `db` transport messages, the Redis key layout, the worker protocol
+  and the handshake are what 1.7 sends.
+- **The authoring API.** `ctx.step`, `ctx.localStep`, `ctx.sleep`, signals, children and `ctx.patched`
+  behave as before.
+
+What changes:
+
+- **The `StateStore` contract.** `beginTurn` and `settleTurn` are required; `tryLockRunAndGet` is gone.
+- **Defaults.** `trackStepStart`, push wakeups and the embedded worker's idle ceiling.
+- **Postgres** opens one extra `LISTEN` connection per long-running process.
+- **Namespaces.** A run with no namespace belongs to `default`, not to every namespace.
+
+The breaking part is in contracts and defaults, not in data. That is why a cluster with 1.x and 2.0
+processes side by side is supported during a rolling deploy, and why a rollback needs no data change.
+
+## Requirements
+
+- Node.js 24 or newer (unchanged).
+- Postgres: any supported version. MySQL 8.0 or 5.7.22+, or MariaDB 10.5+. SQLite 3.35+. See
+  [Database notes](#database-notes).
+- An existing 1.x install (this guide is measured and tested against 1.7). The [data migration](#the-data-migration) ships with 2.0 (`migrateDurableTo2` does
+  not exist in 1.x), and is safe to run while 1.7 processes still serve the database.
+- Every Agora package that declares a peer range on `@adonis-agora/durable` must accept `2.x`. See
+  [Agora packages](#agora-packages): `@adonis-agora/agent` 1.3 does not yet.
+
+```sh
+pnpm add @adonis-agora/durable@^2
+```
+
+`@adonis-agora/durable-dashboard` and `@adonis-agora/durable-eslint-plugin` need no new release: the
+console's routes are unchanged.
+
+## Who has to act
+
+| Your setup | What to do |
+| --- | --- |
+| Bundled Lucid store, `autoSchema: true` | Run the [data migration](#the-data-migration) once. Nothing else is required. |
+| Bundled Lucid store, `autoSchema: false` | **Required:** run the data migration before any 2.0 engine starts. It adds the later columns an old install may lack, and 2.0 reads them without probing. |
+| Postgres behind PgBouncer in transaction or statement mode, no control plane | **Required:** set `wakeups: 'poll'`, or point the durable connection at Postgres directly or at a session-mode pool. See [Push wakeups](#push-wakeups-are-on-by-default). |
+| Tight Postgres `max_connections` | Budget one extra connection per web and worker process (when no control plane is configured). |
+| A custom `StateStore`, a store wrapper, or a test double of one | **Required:** implement `beginTurn` and `settleTurn`. See [Custom stores](#custom-stores). |
+| Several namespaces, and old runs stored without one | Run the data migration before 2.0 engines start. It moves those runs to `default`. |
+| Dashboards, alerts or tests that expect a `running` row for every local step | Steps under 1 s no longer write one. Set `trackStepStart: true` to keep the 1.x behaviour. |
+| `run.completed` handlers that assume the run is still leased | The lease is now released before the event fires. See [Smaller behaviour changes](#smaller-behaviour-changes). |
+| Code that deletes runs with raw SQL | Delete their `durable_run_attributes` rows too. |
+| An app on `@adonis-agora/agent` | Wait for an Agents release that accepts durable 2.x. |
+| Everything else | Upgrade the package and deploy. |
+
+## Breaking changes
+
+### Custom stores must implement `beginTurn` and `settleTurn`
+
+The engine now begins every turn with one `beginTurn` call and ends it with one `settleTurn` call.
+Both are required members of `StateStore`; the optional `tryLockRunAndGet` is removed. If you only use
+the bundled stores (Lucid, in-memory, `CodecStateStore`), nothing changes for you. See
+[Custom stores](#custom-stores) for the contract.
+
+Before (1.x, optional):
+
+```ts
+class MyStore implements StateStore {
+  async tryLockRunAndGet(runId: string, owner: string, leaseUntilMs: number, nowMs: number) {
+    // lease + read the run
+  }
+}
+```
+
+After (2.0, required):
+
+```ts
+import type { BeginTurnOptions, SettleTurnOptions, StateStore } from '@adonis-agora/durable'
+
+class MyStore implements StateStore {
+  async beginTurn(runId: string, owner: string, leaseUntilMs: number, nowMs: number, opts?: BeginTurnOptions) {
+    // lease, optional pending → running, optional history + frontier, read after the lease
+  }
+
+  async settleTurn(runId: string, owner: string, expectedStatuses: RunStatus[], patch: Partial<WorkflowRun>, opts: SettleTurnOptions) {
+    // updateRunIf + release of owner's lease in the same write
+  }
+}
+```
+
+### Namespaces are authoritative
+
+1.x treated a run whose namespace was `NULL` or `''` as belonging to every namespace, so an engine with
+`namespace: 'billing'` would run it. 2.0 treats it as a `default` run: only a `default` engine runs it.
+The [data migration](#the-data-migration) backfills these rows to `'default'`. If they belong to
+another pool, update `durable_workflow_runs.namespace` yourself after the migration.
+
+### `durable_run_attributes` rows are no longer cleaned on `createRun`
+
+1.x deleted leftover search-attribute rows every time it created a run, in case a deleted run with the
+same id had left some behind. Every delete path removes them, so 2.0 drops that `DELETE`, and the data
+migration removes the historical orphans. If you delete runs with raw SQL, delete their
+`durable_run_attributes` rows in the same statement or transaction.
+
+## Default changes
+
+Each of these keeps working without a config change. The snippets show how to get the 1.x behaviour
+back.
+
+### `trackStepStart` defaults to `{ afterMs: 1000 }`
+
+In 1.x every local step wrote a `running` checkpoint before its body ran (`trackStepStart: true`). In
+2.0 the marker is written only if the body is still running after `afterMs`, so a fast step costs one
+checkpoint write instead of two. The marker is written insert-if-absent, so a late one never
+overwrites a result that already landed. The `step.started` event still fires at once in every mode.
+
+Visible effect: in the dashboard, the REST API and the CLI, a step faster than a second no longer
+shows a transient `running` row, and a slower one shows `running` after a second.
+
+The option's type widens from `boolean` to `boolean | { afterMs: number }`, both in
+`config/durable.ts` and in `WorkflowEngineDeps`. `{ afterMs: 0 }` is the same as `true`.
+
+Before (1.x default):
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  // trackStepStart: true, implied
+})
+```
+
+After, to keep 1.x behaviour:
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  trackStepStart: true, // a marker before every step
+  // trackStepStart: { afterMs: 250 }, // a marker for steps slower than 250 ms
+  // trackStepStart: false,            // no marker at all
+})
+```
+
+See [In-flight visibility](/docs/durable/concepts/workflows-and-steps#in-flight-visibility).
+
+### Push wakeups are on by default
+
+2.0 adds two ways to wake a run without waiting for a poll:
+
+- **Timer wakes, every dialect.** A turn that suspends on a timer due within 5 minutes arms an
+  in-process wake on the instance that wrote it. At the due time the run is resumed there, or handed
+  to the run queue when the transport has one. The lease still decides who runs it. The window is the
+  engine option `timerWakeHorizonMs` (default `300000`, `0` turns it off); an engine with a custom
+  `clock` never arms them, and `drain()` disarms them.
+- **Cross-process starts on Postgres.** With no control plane configured, a Postgres store opens a
+  `LISTEN/NOTIFY` channel, `durable_wake` (or `durable_wake_<schema>` when `schema` is set). A start
+  this process will not run itself is published with `pg_notify`, and an idle worker loop wakes at
+  once. With a control plane, its `enqueued` message does this job as in 1.x, and no `LISTEN`
+  connection is opened.
+
+What it costs:
+
+- **One extra Postgres connection per long-running process** (web or worker), held outside the pool.
+  One-off `ace` commands only publish and open no listening connection.
+- **`LISTEN` needs a session.** It does not work through PgBouncer in transaction or statement mode.
+  Session mode or a direct connection works.
+
+A notification is only a hint: a lost one costs latency until the poll finds the work, and a duplicate
+costs one idle tick, because every pickup takes the run's lease.
+
+The new `wakeups: 'push' | 'poll'` config option controls the cross-process channel. `'poll'` restores
+1.x: no `LISTEN` connection, and other instances find cross-process starts on their next poll.
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  wakeups: 'poll', // 1.x behaviour: no LISTEN connection
+})
+```
+
+```ts
+// Only when you build the engine yourself: turn timer wakes off too
+new WorkflowEngine({ /* … */ timerWakeHorizonMs: 0 })
+```
+
+MySQL and SQLite have no `LISTEN`. They get the timer wakes, and use the Redis control plane for
+cross-process starts when one is configured. Without one they keep polling as in 1.x. See
+[Push wakeups](/docs/durable/production#push-wakeups).
+
+New exports: the `WakeBus` interface, `createPgWakeBus`, `wakeChannel`, `LucidStateStore.createWakeBus()`
+and `DEFAULT_TIMER_WAKE_HORIZON_MS`, plus the engine options `wakeBus` (the provider builds it) and
+`timerWakeHorizonMs`.
+
+### The embedded worker's idle ceiling is 30 seconds
+
+`worker.maxIdleIntervalMs` (the embedded worker) and `runWorkerLoop`'s `maxIdleIntervalMs` default to
+`30000` (was `5000`). It only applies when the engine can be woken: a run queue, a control plane, or
+now a wake bus. Otherwise the loop keeps ticking at `intervalMs`.
+
+The consequence: a run whose timer was armed by an instance that then crashed, or a start whose hint
+was lost, is found by the poll within 30 seconds at worst (was 5). Lower it to trade idle queries for
+a shorter worst case:
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  worker: { embedded: true, maxIdleIntervalMs: 5_000 }, // the 1.x ceiling
+})
+```
+
+`node ace durable:work` is not affected: its `--max-idle-interval` flag still defaults to `5000`.
+
+## Smaller behaviour changes
+
+- **The lease is released by the terminal write.** It is free before `run.completed` is emitted and
+  before the parent is notified (1.x released it in the turn's `finally`). Code that relied on "the
+  lease is still held while `run.completed` handlers run" must not.
+- **`getRun` right after `engine.start()` may already read `running`**, because the call that takes
+  the turn's lease also flips it (`beginTurn`). `start()` itself still returns `{ status: 'pending' }`.
+- **Sub-second dispatched steps send no pickup heartbeat.** A single dispatched `ctx.step` no longer
+  stamps `lastHeartbeatAt` or emits a `step.heartbeat` event at pickup, unless `remoteRedispatchMs` is
+  under 10 seconds.
+- **Lucid's `db:query` events on MySQL and SQLite** no longer see durable's hot statements unless
+  `debug` is on, as was already the case on Postgres. They are sent as constant SQL now.
+- **A refused wake is stamped even while the refusing engine drains.** 1.x skipped the stamp when
+  draining, so the wake waited for the reconcile timer.
+- **An explicit retry right after a failure runs the run.** `resume` on a run that failed after the
+  caller's last read, or while a lifecycle publish held its lease, runs it instead of reporting
+  `failed` or refusing the turn.
+- **Faster turns change interleavings.** Tests that assert exact turn counts under simulated latency
+  may see an extra turn: a conservative re-drive, never a lost wake.
+
+## Upgrade steps
+
+1. Check [Who has to act](#who-has-to-act), and set `wakeups`, `trackStepStart` or
+   `worker.maxIdleIntervalMs` if you want the 1.x behaviour of any of them.
+2. Upgrade the package, and fix the type errors in custom stores, store wrappers or test doubles
+   (`beginTurn`, `settleTurn`, and `trackStepStart` if you typed it as `boolean`).
+3. Add the [data migration](#the-data-migration) and run it from the 2.0 build (your release step,
+   or a one-off `node ace migration:run` with the new code) while the 1.7 processes keep serving.
+   Optionally dry-run it first to see the counts.
+4. Deploy 2.0 to web and worker processes in any order. Mixed 1.x and 2.0 processes are fine during
+   the rollout (see [Rolling deploy](#rolling-deploy)).
+5. Watch the Postgres connection count, step latency and the dashboard's running steps.
+
+## The data migration
+
+`migrateDurableTo2` moves a 1.x database to what 2.0 expects. It is additive and idempotent (a second
+run reports zeros), never touches run history (checkpoints, waiters, buffered signals and events,
+schedules), and is safe to run while 1.x engines serve the same database: 1.x already reads an empty
+namespace as `default`, and never reads orphan attribute rows.
+
+| Step | What it does |
+| --- | --- |
+| Schema repair | `createDurableTables`: adds every later column and index an install created with `autoSchema: false` or an old migration may lack. Skipped with `dryRun`. |
+| Namespace backfill | Sets `namespace = 'default'` on runs where it is `NULL` or `''`, `batchSize` runs per statement. |
+| Orphan cleanup | Deletes the `durable_run_attributes` rows whose run no longer exists, `batchSize` runs per statement. |
+
+It returns a `DurableMigrationReport`:
+`{ namespacesBackfilled, orphanAttributesDeleted, schemaRepaired }`.
+
+Add it as a migration. The package ships the same body as the stub
+`stubs/database/migrations/upgrade_durable_to_2.stub`; `node ace configure` does not publish it, so
+create the file yourself:
+
+```sh
+node ace make:migration upgrade_durable_to_2
+```
+
+```ts title="database/migrations/xxxx_upgrade_durable_to_2.ts"
+import app from '@adonisjs/core/services/app'
+import { BaseSchema } from '@adonisjs/lucid/schema'
+import db from '@adonisjs/lucid/services/db'
+import { migrateDurableTo2 } from '@adonis-agora/durable'
+
+// The top-level `schema` of config/durable.ts, if you set one.
+const configured = app.config.get('durable.schema', undefined)
+const schema = typeof configured === 'string' ? configured : undefined
+
+export default class extends BaseSchema {
+  static disableTransactions = true
+
+  async up() {
+    await migrateDurableTo2(db, this.db.connectionName, { schema })
+  }
+
+  // No-op on purpose: 1.x reads a migrated database as it is.
+  async down() {}
+}
+```
+
+```sh
+node ace migration:run
+```
+
+`static disableTransactions = true` is required for the same reason as on the
+[published migration](/docs/durable/stores/lucid#run-the-migration).
+
+To see the counts first, call it with `dryRun: true` from `node ace repl` (or a one-off script). A dry
+run changes nothing and reports what it would do; its orphan count is the number of runs whose rows
+would go, not the number of rows:
+
+```ts
+await loadDb()
+const { migrateDurableTo2 } = await import('@adonis-agora/durable')
+await migrateDurableTo2(db, 'pg', { dryRun: true })
+// { namespacesBackfilled: 1204, orphanAttributesDeleted: 37, schemaRepaired: false }
+```
+
+`batchSize` (default `5000`) bounds each backfill `UPDATE` and orphan `DELETE`, so a statement stays
+short on a large table. Pass a smaller one if your database is sensitive to long writes:
+
+```ts
+await migrateDurableTo2(db, this.db.connectionName, { schema, batchSize: 1000 })
+```
+
+### In-flight runs
+
+No drain is needed. The persisted run and history layout, and what it means, is the same in 1.x and
+2.0: runs suspended by 1.x resume on 2.0 from where they stopped, and the reverse. `running` markers
+written by 1.x are overwritten by the step's outcome as before; they never short-circuit replay.
+Restarting a process (any upgrade) drops its in-memory sticky continuations, so the next turn of
+those runs replays, as on any 1.x restart.
+
+## Rolling deploy
+
+Nothing persisted or on the wire changed, and both versions take the same run lease on the same
+columns, so 1.x and 2.0 processes can serve one store at once. A run may be advanced by a 1.x engine
+and then by a 2.0 engine; the lease makes them take turns, never run it at the same time.
+
+1. With the 1.7 processes still serving, run the data migration from the 2.0 build (optionally a dry
+   run first).
+2. Roll the engines and workers to 2.0 in any order.
+3. A custom `StateStore` must have `beginTurn` and `settleTurn` before its first 2.0 engine starts: the
+   first turn calls them.
+
+During the mixed window:
+
+- Runs started by 1.x processes send no Postgres `NOTIFY`. 2.0 workers find them on their next poll.
+- 1.x processes keep writing a `running` marker before every local step.
+- 1.x engines would still run no-namespace runs in any namespace, but after step 1 there are none.
+
+If you'd rather avoid a mixed cluster (say, a custom store whose 2.0 implementation changes data),
+cut over instead: stop the 1.x engines (they drain on `SIGTERM`), run the migration, start the 2.0
+engines. In-flight runs continue on 2.0 from where 1.x left them.
+
+## Rollback
+
+Redeploy 1.7.x. No data change is needed: 2.0 writes nothing 1.7 cannot read (same columns, same
+values; `'default'` namespaces and removed orphans are valid 1.x data), which is why the migration's
+`down()` does nothing. Before you redeploy:
+
+- **Remove `wakeups`** from `config/durable.ts`. 1.7's config type rejects the key at compile time.
+  The extra `LISTEN` connection goes away with 2.0.
+- **Change `trackStepStart: { afterMs }`** back to a boolean, or remove it. An object is not a valid
+  1.x value.
+- **Custom stores** can keep `beginTurn` and `settleTurn`; 1.7 doesn't call them. `tryLockRunAndGet`
+  was optional in 1.x, so you don't need to bring it back.
+
+## Database notes
+
+| Database | Requires | Push wakeups | Notes |
+| --- | --- | --- | --- |
+| Postgres | Any supported version | Timer wakes, plus `LISTEN/NOTIFY` for cross-process starts | One extra connection per long-running process. `beginTurn` and `settleTurn` are one statement each. |
+| MySQL / MariaDB | MySQL 8.0 or 5.7.22+, MariaDB 10.5+ (`JSON_OBJECT`, `JSON_ARRAYAGG`) | Timer wakes; cross-process starts through the Redis control plane when configured | `beginTurn` is an `UPDATE` plus one `SELECT` (no `UPDATE … RETURNING`) and reports the start through `LAST_INSERT_ID(expr)`. The checkpoint upsert uses `ON DUPLICATE KEY UPDATE col = VALUES(col)`, deprecated but supported on MySQL 8.x. Tested on MySQL 8.4. |
+| SQLite | 3.35+ (`RETURNING`; `better-sqlite3` bundles a newer one) | Timer wakes; cross-process starts through the Redis control plane when configured | `beginTurn` is one `BEGIN IMMEDIATE` transaction. Only `better-sqlite3` gets the constant-SQL path; `sqlite3` and `libsql` use the query builder (correct, slower) and are not covered by the test suite. |
+
+On every dialect, 2.0's `beginTurn` names every runs and checkpoints column of the current schema
+without probing for it (`origin`, `awaiting_decision_task_id`, `wake_requested_at`, `tenant_id`,
+`tenant_kind`, `queue`, `parallel_group`, `last_heartbeat_at`, `heartbeat_progress`, `transport`). The
+data migration's schema repair adds the ones an old install lacks. See also
+[Dialect requirements](/docs/durable/stores/lucid#dialect-requirements).
+
+## Custom stores
+
+A custom store must implement both new methods and pass the updated conformance kit,
+`runStateStoreContract` from `@adonis-agora/durable/testing/conformance`. It adds cases for
+`beginTurn` (lease, start, skipped statuses, namespaces, history, frontier) and `settleTurn` (release,
+a foreign lease, a kept wake request, settled seqs, singleton markers). See
+[Writing a custom store](/docs/durable/stores#writing-a-custom-store).
+
+| 1.x | 2.0 |
+| --- | --- |
+| `tryLockRunAndGet` (optional) | `beginTurn(runId, owner, leaseUntilMs, nowMs, opts?) → TurnStart \| null` (required) |
+| `updateRunIf` followed by `releaseRunLock` / `releaseRunLockUnlessWakeRequested` at the end of a turn | `settleTurn(runId, owner, expectedStatuses, patch, opts) → TurnSettle` (required) |
+
+**`beginTurn`** takes the lease with the same compare-and-set as `tryLockRun`. With
+`opts.startWorkflows` (keys built with the exported `turnStartKey(workflow, version)`) it flips a
+`pending` run of those workflows to `running`, stamping `updatedAt`; `started: true` only when this
+call did the flip. With `opts.history` it reads the checkpoints in seq order (`input` left out of
+`completed` rows) and the history frontier: the highest seq over checkpoints and signal waiters, `-1`
+when there are none. `opts.skipStatuses` and `opts.namespaces` filter which runs may be leased (a
+`NULL` namespace matches `'default'`). Everything returned must be read after the lease is taken, in
+one atomic step where the store can. It returns `null`, and writes nothing, when the run is not
+leased.
+
+**`settleTurn`** is `updateRunIf` plus the release of `owner`'s lease in the same write.
+`opts.release: 'always'` is a terminal outcome; `'unlessWakeRequested'` is a suspend, which keeps the
+lease when `wakeRequestedAt` is set. It returns `{ applied, released, settledSeqs, woken?, waiters? }`:
+`settledSeqs` lists which of `opts.waitSeqs` are `completed` or `failed`, read after the release in the
+same step. A terminal settle drops the singleton admission markers from the run's tags, as
+`updateRunIf` does; `opts.slotFree: true` lets the store skip reading the tags first. The optional
+`opts.waiterProbe: { token, prefix }` asks whether a signal waiter exists on `token` or under `prefix`;
+a store may leave `waiters` undefined, and the engine then looks the waiters up as in 1.x.
+
+Notes:
+
+- `listCheckpointsForReplay` stays optional. The engine uses it only when a turn must re-read its
+  history after clearing a wake request; the history normally comes from `beginTurn`.
+- `CodecStateStore` forwards `beginTurn` and `settleTurn`, decoding the run and history and encoding
+  the patch.
+- `InMemoryStateStore.beginTurn` is atomic, but its `settleTurn` is composed on purpose from its own
+  overridable `updateRunIf` and `releaseRunLock*`, so test subclasses that hook those keep staging the
+  same races. Tests that need to prove atomic end-of-turn behaviour must use a SQL store. A test
+  double that overrode `tryLockRunAndGet` must override `beginTurn` instead.
+- The history frontier assumes only the primitive that claimed a step position writes at it. Every
+  engine path does this. A custom integration that writes checkpoints at new positions of a live run
+  while a turn runs (unsupported in 1.x too) would be missed by that turn.
+- A store that deletes runs must also delete their `durable_run_attributes` rows (or the equivalent);
+  `createRun` no longer cleans them up.
+- MySQL's `affectedRows` counts changed rows. `beginTurn` and `settleTurn` rely on the lease and stamp
+  values changing (they always do), the same assumption as 1.x's `updateRunIf`.
+- New exported types: `BeginTurnOptions`, `TurnStart`, `SettleTurnOptions`, `TurnSettle`,
+  `TrackStepStart`; helpers `turnStartKey` and `DEFAULT_TRACK_STEP_START`.
+
+## Agora packages
+
+A package that declares a peer range on `@adonis-agora/durable` below `2.0.0` stops your package
+manager from installing durable 2.0 next to it (or warns, depending on its peer settings).
+
+- **`@adonis-agora/agent`** runs its agent loop as a durable workflow and depends on `ctx.localStep`
+  and `ctx.patched` replay, which behave the same in 2.0, and it implements no store. Its 1.3 release
+  declares `@adonis-agora/durable` `>=0.43.3 <2.0.0`, so it accepts every 1.x but not 2.0. Upgrade
+  durable once an Agents release widens that range (to `<3.0.0`) and has been tested against 2.0.
+- **Other Agora packages** that only start workflows or read runs through the public API need no code
+  change, but check their declared peer range the same way before you upgrade.
+- **`@adonis-agora/durable-dashboard`** and **`@adonis-agora/durable-eslint-plugin`** have no peer
+  dependency on durable and work unchanged.
+
+## Performance
+
+Measured with the benches in `packages/adonis/bench`: 1.7.0 against 2.0, both builds running the same
+script, 5 interleaved rounds each on the same pinned CPUs, median shown (Postgres 17, MySQL 8.4,
+SQLite in WAL mode with `better-sqlite3`). The machine was shared, so wall-clock numbers move between
+rounds; statement counts are deterministic.
+
+| Scenario | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| 10 local steps, workflows/s (200 workflows, 16 starters) | 170 → 332 | 51.8 → 102 | 163 → 475 |
+| 10 local steps, SQL statements per workflow | 43.8 → 13.5 | 43.9 → 15.4 | 43.8 → 18.3 |
+| 10 local steps, engine CPU per workflow | 5.38 → 1.97 ms | 7.21 → 3.13 ms | 5.66 → 1.44 ms |
+| 10 local steps, one run at a time, p50 | 34.3 → 17.1 ms | 87.3 → 46.0 ms | 4.36 → 1.05 ms |
+| Empty run, workflows/s | 568 → 884 | 233 → 365 | 597 → 1161 |
+| 3 children, workflows/s | 94.0 → 116 | 33.8 → 47.9 | 82.1 → 128 |
+| BullMQ dispatched steps, workflows/s (1 engine, 4 workers) | 94.5 → 124 | 41.6 → 52.6 | 133 → 195 |
+| Dispatched steps, SQL statements per step | 9.01 → 4.81 | 12.0 → 8.41 | 13.0 → 8.81 |
+| `ctx.sleep`, due → resumed, p50 | 965 → 11 ms | 974 → 24 ms | 954 → 3.3 ms |
+| Run started in another process, start → completed, p50 | 867 → 12 ms | 876 → 870 ms | 852 → 852 ms |
+
+The last two rows use a real worker loop with the embedded worker's defaults (1 s tick). MySQL and
+SQLite have no `LISTEN`, so without a Redis control plane a cross-process start still waits for the
+next tick; with one they get the control plane's nudge, which these benches did not measure.
+
+An idle Postgres worker with push wakeups and the 30 s idle ceiling dropped from 316 to 29.5 SQL
+statements per minute (steady state over 2 minutes). On MySQL and SQLite without Redis the idle cost
+is unchanged, and `node ace durable:work`, whose idle ceiling stays at 5 s, polls more often than that.
+
+Dispatched steps gain in SQL and engine CPU but not in step-to-step latency: their cost sits in the
+broker (about 95 Redis commands per step, mostly inside BullMQ's Lua scripts), which 2.0 leaves
+unchanged so the wire stays compatible.
+
+The full tables, including p99s, memory and the methodology, are in the repository's
+`packages/adonis/bench/results-2-0.md`, and the design behind them in [Design: durable 2.0 performance](/docs/durable/design-2-0-performance).

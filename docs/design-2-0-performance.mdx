@@ -6,10 +6,9 @@ icon: Gauge
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-<Callout type="warn">
-  Design document for the next major version. It is not released or versioned. The numbers come from
-  the benches in `packages/adonis/bench` (`results-2-0.md`); the breaking changes are listed in full
-  in `docs/migration-notes-2-0-raw.md`.
+<Callout type="info">
+  Design document for durable 2.0. The numbers come from the benches in `packages/adonis/bench`
+  (`results-2-0.md`). What an app has to change is in [Migrating to 2.0](/docs/durable/migrating-to-2-0).
 </Callout>
 
 ## Goal
@@ -183,8 +182,9 @@ configured.
 A notification is a hint, never the source of truth. A lost one costs latency until the poll finds
 the work; a duplicated one costs one idle tick, because every pickup takes the run's lease. Tests
 drop and duplicate hints on purpose (`test/engine/push-wakeups.spec.ts`). With a push channel
-present the idle worker loop's backoff ceiling is 30 s (was 5 s): polling stays as the backstop for
-crashed instances and lost hints, not as the wake path.
+present the idle worker loop's backoff ceiling defaults to 30 s (was 5 s; `node ace durable:work` keeps
+its `--max-idle-interval` flag default of 5 s): polling stays as the backstop for crashed instances and
+lost hints, not as the wake path.
 
 ## Measured outcome
 
@@ -257,6 +257,8 @@ grouping its statements into one transaction is the win there.
 | Stored procedures / `multipleStatements` | Not taken. On Postgres and SQLite a data-modifying CTE or a synchronous transaction gives one round trip with no deploy-time artefact. On MySQL they would save one round trip per turn start and suspend; see the per-dialect plan. |
 | Partitioned tables | Out of scope for per-step cost. They help retention (dropping a partition instead of `DELETE`) and could come later as an opt-in schema. |
 | `LISTEN/NOTIFY` for the db transport's own message tables | Not done. 2.0's wake bus covers engine-level wakes (timers, cross-process starts). The db transport still polls its message tables for step jobs and results; giving it `NOTIFY` is a transport-level change. |
+| MySQL: fold the terminal waiter probe into the `UPDATE` | Deferred. Saves the one `SELECT` after a terminal `UPDATE`, but needs a `multipleStatements` connection or a stored procedure (see the per-dialect plan). |
+| Insert a dispatched step's `pending` row in the suspend's write | Deferred. One statement fewer per dispatched step, but the dispatch has to be deferred until the turn is quiescent. |
 | Group commit across runs | Deferred. Batching checkpoint writes of concurrent runs into one statement would trade a tick of latency for throughput under load. It is a store-internal change that needs no major. |
 | Fewer Redis commands per dispatched step | Deferred. About 95 Redis commands per step, most of them inside BullMQ's Lua scripts. A leaner results path (a stream instead of a results queue) would break the wire protocol and the BullMQ integration, which is a separate project. |
 
@@ -270,4 +272,4 @@ grouping its statements into one transaction is the win there.
 * **Behaviour.** `trackStepStart` defaults to `{ afterMs: 1000 }`. A run's namespace is
   authoritative. The lease is released by the terminal write itself.
 * **Wire / Redis.** Unchanged. A rolling upgrade with 1.7 and 2.0 engines side by side is supported
-  (see `migration-notes-2-0-raw.md`).
+  (see [Rolling deploy](/docs/durable/migrating-to-2-0#rolling-deploy)).

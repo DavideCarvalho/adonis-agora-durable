@@ -64,7 +64,7 @@ const PUBLISHED: { path: string; entity?: string }[] = [
   { path: 'database/migrations/create_durable_transport_messages.stub' },
   { path: 'database/migrations/add_durable_run_list_indexes.stub' },
   // Not published by `configure` (a fresh install is already 2.0): an existing 1.x install copies it
-  // to move its data to 2.0 (see docs/migration-notes-2-0-raw.md).
+  // to move its data to 2.0 (see docs/migrating-to-2-0.mdx).
   { path: 'database/migrations/upgrade_durable_to_2.stub' },
   // Not published by `configure` — emitted by `node ace make:workflow <name>`.
   { path: 'make/workflow/main.stub', entity: 'order' },

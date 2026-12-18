@@ -250,8 +250,9 @@ Reading:
 
 ## After folding in the 1.x optimization branch (HEAD vs 2.0-before-merge vs master)
 
-`perf/durable-max-optimization` (the non-breaking 1.x line) folded into 2.0; see migration notes
-§1.7 for what came in, what was superseded and what was dropped. Three builds interleaved, every
+`perf/durable-max-optimization` (the non-breaking 1.x line) folded into 2.0; see
+`docs/design-2-0-performance.mdx` ("Folding in the 1.x optimization line") for what came in, what was
+superseded and what was dropped. Three builds interleaved, every
 round rotating their order, 5 rounds, `taskset -c 4-7`, median (min–max): **master** = `4c02bebe`
 (1.7.0), **pre** = `6af567c5` (2.0 before the merge), **post** = the merged branch.
 
