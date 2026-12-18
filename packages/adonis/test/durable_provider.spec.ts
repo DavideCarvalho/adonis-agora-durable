@@ -233,6 +233,19 @@ describe('DurableProvider', () => {
     expect((engine as unknown as { timerBatchSize: number }).timerBatchSize).toBe(50);
   });
 
+  it('forwards timerWakeHorizonMs to the engine, and keeps the default without it', async () => {
+    const off = fakeApp({ timerWakeHorizonMs: 0 });
+    new DurableProvider(off.app).register();
+    expect((await off.resolve()) as unknown as { timerWakeHorizonMs: number }).toMatchObject({
+      timerWakeHorizonMs: 0,
+    });
+    const dflt = fakeApp({});
+    new DurableProvider(dflt.app).register();
+    expect((await dflt.resolve()) as unknown as { timerWakeHorizonMs: number }).toMatchObject({
+      timerWakeHorizonMs: 5 * 60_000,
+    });
+  });
+
   it('forwards reconcileMs and blockedPollMs to the engine', async () => {
     const { app, resolve } = fakeApp({ reconcileMs: 60_000, blockedPollMs: 250 });
     new DurableProvider(app).register();

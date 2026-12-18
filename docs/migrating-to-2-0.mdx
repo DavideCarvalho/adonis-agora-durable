@@ -184,9 +184,10 @@ export default defineConfig({
 })
 ```
 
-```ts
-// Only when you build the engine yourself: turn timer wakes off too
-new WorkflowEngine({ /* … */ timerWakeHorizonMs: 0 })
+```ts title="config/durable.ts"
+export default defineConfig({
+  timerWakeHorizonMs: 0, // turn timer wakes off too
+})
 ```
 
 MySQL and SQLite have no `LISTEN`. They get the timer wakes, and use the Redis control plane for

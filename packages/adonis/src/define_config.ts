@@ -458,6 +458,14 @@ export interface BaseDurableConfig {
    */
   blockedPollMs?: number;
   /**
+   * A turn that suspends on a timer due within this many ms (a `ctx.sleep`, a deadline) arms an
+   * in-process wake for it on the instance that suspended it, so the run resumes when the timer is due
+   * instead of on the next timer poll; with a run queue the wake is enqueued instead. A hint only: the
+   * lease arbitrates and the timer poll still resumes the run if this process goes away. Never armed
+   * under a custom engine `clock`; `drain()` disarms it. `0` turns it off. Default 300 000 (5 min).
+   */
+  timerWakeHorizonMs?: number;
+  /**
    * Opt-in liveness window (ms) for a remote (polyglot) workflow TURN. A dispatched turn with no
    * decision and no run-scoped heartbeat for this long is presumed lost and re-driven: a fresh turn
    * is dispatched with the same history (the worker's replay is deterministic), and a late decision

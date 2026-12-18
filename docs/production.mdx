@@ -118,7 +118,7 @@ A started run then stays `pending` until a `durable:work` pod picks it up: at on
 
 Since 2.0 an instance learns about new work without waiting for its next poll. It works on two levels:
 
-- **Timer wakes, every dialect.** A turn that suspends on a timer due within the next 5 minutes (`ctx.sleep`, a step retry, a deadline) arms an in-process wake on the instance that wrote it. At the due time the run is resumed there, or handed to the transport's run queue when there is one. The lease still decides who runs it, so a wake that finds the run already taken, or not yet due, just parks again. A timer further out, or one whose process died, is found by the timer poll as before. The window is the engine option `timerWakeHorizonMs` (default `300000`; `0` turns timer wakes off), and an engine built with a custom `clock` never arms them. `drain()` disarms them all.
+- **Timer wakes, every dialect.** A turn that suspends on a timer due within the next 5 minutes (`ctx.sleep`, a step retry, a deadline) arms an in-process wake on the instance that wrote it. At the due time the run is resumed there, or handed to the transport's run queue when there is one. The lease still decides who runs it, so a wake that finds the run already taken, or not yet due, just parks again. A timer further out, or one whose process died, is found by the timer poll as before. The window is the `timerWakeHorizonMs` option of `config/durable.ts` (or of an engine you build yourself) (default `300000`; `0` turns timer wakes off), and an engine built with a custom `clock` never arms them. `drain()` disarms them all.
 - **Cross-process starts.** With a control plane configured, its `enqueued` message already wakes idle worker loops (as in 1.x). Without one, a Postgres store opens a `LISTEN/NOTIFY` channel (`durable_wake`, or `durable_wake_<schema>` with a [`schema`](/docs/durable/stores/lucid)): a start this process will not run itself is published with `pg_notify`, and the notification wakes the idle loop at once. MySQL and SQLite have no `LISTEN`, so without Redis they keep finding such runs on the poll.
 
 A notification is a hint, never the source of truth. A lost one costs latency until the poll finds the work, and a duplicate costs one idle tick, since every pickup takes the run's lease. The listening connection reconnects with backoff and, after each reconnect, tells the engine to look for work once.
@@ -134,7 +134,7 @@ export default defineConfig({
 })
 ```
 
-`wakeups: 'poll'` only removes the cross-process channel. Timer wakes stay on (set `timerWakeHorizonMs: 0` on an engine you build yourself to turn them off too), and the poll stays the backstop either way. With a wake channel present, the embedded worker's idle backoff can grow to 30 seconds (see [`maxIdleIntervalMs`](/docs/durable/authoring/scheduling#running-the-loop-in-the-web-process)), so a start whose hint was lost, or a timer armed by a process that crashed, is found within that bound.
+`wakeups: 'poll'` only removes the cross-process channel. Timer wakes stay on (set `timerWakeHorizonMs: 0` in `config/durable.ts` to turn them off too), and the poll stays the backstop either way. With a wake channel present, the embedded worker's idle backoff can grow to 30 seconds (see [`maxIdleIntervalMs`](/docs/durable/authoring/scheduling#running-the-loop-in-the-web-process)), so a start whose hint was lost, or a timer armed by a process that crashed, is found within that bound.
 
 ## 3. Crash recovery is a lease
 
