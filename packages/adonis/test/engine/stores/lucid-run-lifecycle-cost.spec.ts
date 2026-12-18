@@ -146,15 +146,15 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
     }
   });
 
-  it('a terminal settle of a run holding no slot is one statement on Postgres', async () => {
+  it('a terminal settle of a run holding no slot is one statement', async () => {
     const { db, s } = await store();
     try {
       await s.createRun(run('r1', { status: 'running', tags: ['mine'] }));
       const sql = await statements(db, () =>
         s.updateRun('r1', { status: 'completed', output: 1, updatedAt: at }),
       );
-      if (name === 'postgres') expect(sql).toHaveLength(1);
-      else expect(opensTransaction(sql)).toBe(true);
+      expect(sql).toHaveLength(1);
+      expect(opensTransaction(sql)).toBe(false);
       const settled = await s.getRun('r1');
       expect(settled?.status).toBe('completed');
       expect(settled?.tags).toEqual(['mine']);

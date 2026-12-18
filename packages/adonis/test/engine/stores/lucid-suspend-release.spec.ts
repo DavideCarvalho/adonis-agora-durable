@@ -8,8 +8,8 @@ import { dbBackends } from '../../support/backends.js';
 
 /**
  * `suspendRunReleasingLease`: a suspending turn's status write, its lease release (unless a wake asked
- * for another turn) and its re-check of what it waits on, as one statement on Postgres. Elsewhere it
- * declines (`undefined`) and the engine makes the separate calls.
+ * for another turn) and its re-check of what it waits on. One statement on Postgres and SQLite (UPDATE
+ * … RETURNING); on MySQL, which has no RETURNING, the UPDATE and one read after it.
  */
 
 const opened: Database[] = [];
@@ -44,18 +44,25 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
     return s;
   }
 
-  if (name !== 'postgres') {
-    it('declines: the engine makes the separate calls', async () => {
-      const s = await store();
-      expect(
-        await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', []),
-      ).toBeUndefined();
-      const r = await s.getRun('r1');
-      expect(r?.status).toBe('running');
-      expect(r?.lockedBy).toBe('me');
-    });
-    return;
-  }
+  it('is one statement (two on MySQL, which has no RETURNING)', async () => {
+    const s = await store();
+    await s.hasSignalWaiter('r1', 'warm'); // a first statement, so the column probes are done
+    await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', []);
+    await s.updateRun('r1', { status: 'running' });
+    expect(await s.tryLockRun('r1', 'me', 10_000, 0)).toBe(true);
+    const db = opened.at(-1) as Database;
+    const sent: string[] = [];
+    const client = db.connection().getWriteClient();
+    const onQuery = (q: { sql: string }) => sent.push(q.sql);
+    client.on('query', onQuery);
+    try {
+      const done = await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', [0]);
+      expect(done).toEqual({ applied: true, released: true, settledSeqs: [] });
+    } finally {
+      client.off('query', onQuery);
+    }
+    expect(sent).toHaveLength(name === 'mysql' ? 2 : 1);
+  });
 
   it('suspends and lets go of the lease, reporting the settled wait seqs', async () => {
     const s = await store();

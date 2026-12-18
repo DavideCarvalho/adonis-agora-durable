@@ -452,13 +452,44 @@ export class LucidStateStore implements StateStore {
   ): Promise<true | undefined> {
     if (!settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
     const hot = this.hot();
-    if (!hot) return undefined;
+    if (!hot && !this.oneStatementDialect()) return undefined;
     const ownTags = 'tags' in patch;
     const row = await this.releaseSlot(this.client(), runId, patch, !ownTags);
     const keys = Object.keys(row);
     if (keys.length === 0) return undefined;
     if (owner !== undefined && (keys.includes('locked_by') || keys.includes('locked_until'))) {
       return undefined;
+    }
+    if (!hot) {
+      // Any other dialect: the same one UPDATE, built by Knex.
+      const client = this.client();
+      const knex = client.getWriteClient();
+      const q = client.from(this.t.runs).knexQuery.where('id', runId);
+      if (expectedStatuses !== undefined) q.whereIn('status', expectedStatuses);
+      if (!ownTags) {
+        q.andWhere((w) => {
+          w.whereNull('tags').orWhere((marks) => {
+            for (const tag of SINGLETON_RESERVED_TAGS) {
+              marks.andWhere('tags', 'not like', `%${JSON.stringify(tag)}%`);
+            }
+          });
+        });
+      }
+      const values: Record<string, unknown> = { ...row };
+      if (owner !== undefined) {
+        // `locked_until` first: MySQL's SET sees the values assigned before it in the same UPDATE.
+        values.locked_until = knex.raw('case when ?? = ? then null else ?? end', [
+          'locked_by',
+          owner,
+          'locked_until',
+        ]);
+        values.locked_by = knex.raw('case when ?? = ? then null else ?? end', [
+          'locked_by',
+          owner,
+          'locked_by',
+        ]);
+      }
+      return rowsAffected(await q.update(values)) === 1 ? true : undefined;
     }
     const { count } = await hot.run(
       this.sql.settleRun(keys, expectedStatuses !== undefined, !ownTags, owner !== undefined),
@@ -478,7 +509,8 @@ export class LucidStateStore implements StateStore {
     patch: Partial<WorkflowRun>,
     owner: string,
   ): Promise<{ applied: boolean; released: boolean } | undefined> {
-    if (!settlesTerminally(patch) || 'searchAttributes' in patch || !this.hot()) return undefined;
+    if (!settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
+    if (!this.hot() && !this.oneStatementDialect()) return undefined;
     if ('lockedBy' in patch || 'lockedUntil' in patch) return undefined;
     if (await this.settleTerminallyHot(runId, expectedStatuses, patch, owner)) {
       return { applied: true, released: true };
@@ -1111,8 +1143,18 @@ export class LucidStateStore implements StateStore {
           .update({ locked_by: owner, locked_until: leaseUntilMs });
         return (await trx.from(this.t.runs).whereIn('id', ids)) as RunRow[];
       });
+    } else if (this.oneStatementDialect() === 'sqlite') {
+      // One statement too: SQLite has UPDATE … RETURNING, and a single writer, so the oldest free
+      // rows the subquery picks are leased before any other claimer runs (no row locks to skip).
+      rows = (await updateReturning(
+        client,
+        client
+          .from(this.t.runs)
+          .whereIn('id', oldest(client.from(this.t.runs)))
+          .update({ locked_by: owner, locked_until: leaseUntilMs }),
+      )) as unknown as RunRow[];
     } else {
-      // SQLite has no row locks to skip: each run is taken with the lease's own compare-and-set.
+      // Another dialect: each run is taken with the lease's own compare-and-set.
       const claimed: WorkflowRun[] = [];
       const candidates = (await free(client.from(this.t.runs))
         .orderBy('created_at', 'asc')
@@ -1211,6 +1253,21 @@ export class LucidStateStore implements StateStore {
       return rows[0] ? rowToRun(rows[0] as unknown as RunRow) : null;
     }
     const client = this.client();
+    if (this.oneStatementDialect() === 'sqlite') {
+      // As on Postgres below: SQLite has UPDATE … RETURNING too.
+      const [row] = await updateReturning(
+        client,
+        this.fenced(
+          client
+            .from(this.t.runs)
+            .where('id', runId)
+            .andWhere((q) => {
+              q.whereNull('locked_until').orWhere('locked_until', '<=', nowMs);
+            }),
+        ).update({ locked_by: owner, locked_until: leaseUntilMs }),
+      );
+      return row ? rowToRun(row as unknown as RunRow) : null;
+    }
     if (client.dialect.name === 'postgres') {
       // One statement: the lease's compare-and-set and the read of the row it locked. The scope
       // fence sits in the WHERE clause, so a run outside it is neither locked nor read.
@@ -1255,13 +1312,24 @@ export class LucidStateStore implements StateStore {
     owner: string,
     waitSeqs: number[],
   ): Promise<SuspendRelease | undefined> {
-    const hot = this.hotFor(patch);
-    if (!hot || !(await this.hasWakeMarkerColumn())) return undefined;
+    if (settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
+    const hot = this.hot();
+    const plain = hot ? undefined : this.oneStatementDialect();
+    if ((!hot && !plain) || !(await this.hasWakeMarkerColumn())) return undefined;
     const row = await this.releaseSlot(this.client(), runId, patch);
     const keys = Object.keys(row);
-    if (keys.length === 0 || keys.includes('locked_by') || keys.includes('locked_until')) {
+    if (
+      keys.length === 0 ||
+      keys.includes('locked_by') ||
+      keys.includes('locked_until') ||
+      keys.includes('wake_requested_at')
+    ) {
       return undefined;
     }
+    if (plain) {
+      return this.suspendReleasingPlain(plain, runId, expectedStatuses, row, owner, waitSeqs);
+    }
+    if (!hot) return undefined;
     const rows = await hot.rows(this.sql.suspendReleasing(keys), [
       ...keys.map((k) => row[k]),
       owner,
@@ -1280,6 +1348,108 @@ export class LucidStateStore implements StateStore {
       released: applied.released === true,
       settledSeqs: settled.map(Number),
     };
+  }
+
+  /**
+   * {@link suspendRunReleasingLease} off the Postgres hot path. SQLite: the same one UPDATE …
+   * RETURNING. MySQL has no RETURNING: the UPDATE (the release decided in its SET, as on the others),
+   * then one read of whose lease it is now and of the settled wait seqs, after the release as the
+   * engine's separate re-check was: two statements instead of three.
+   */
+  private async suspendReleasingPlain(
+    dialect: 'mysql' | 'sqlite',
+    runId: string,
+    expectedStatuses: RunStatus[],
+    row: Record<string, unknown>,
+    owner: string,
+    waitSeqs: number[],
+  ): Promise<SuspendRelease> {
+    const client = this.client();
+    const keys = Object.keys(row);
+    const mine = '?? = ? and ?? is null';
+    const mineArgs = ['locked_by', owner, 'wake_requested_at'];
+    // `locked_until` first: MySQL's SET sees the values assigned before it in the same UPDATE.
+    const set = [
+      ...keys.map(() => '?? = ?'),
+      `?? = case when ${mine} then null else ?? end`,
+      `?? = case when ${mine} then null else ?? end`,
+    ].join(', ');
+    const setArgs = [
+      ...keys.flatMap((k) => [k, row[k]]),
+      'locked_until',
+      ...mineArgs,
+      'locked_until',
+      'locked_by',
+      ...mineArgs,
+      'locked_by',
+    ];
+    const statuses = expectedStatuses.map(() => '?').join(', ');
+    const update = `update ?? set ${set} where ?? = ? and ?? in (${statuses})`;
+    const updateArgs = [this.t.runs, ...setArgs, 'id', runId, 'status', ...expectedStatuses];
+    const seqs = waitSeqs.length ? waitSeqs.map(() => '?').join(', ') : 'null';
+    const settled =
+      `(select group_concat(?? order by ?? separator ',') from ?? where ?? = ? and ?? in (${seqs}) ` +
+      `and ?? in ('completed', 'failed'))`;
+    if (dialect === 'sqlite') {
+      const sqliteSettled = settled.replace(" order by ?? separator ','", '');
+      const result = (await client.rawQuery(
+        `${update} returning (?? is not ?) as released, ${sqliteSettled} as settled`,
+        [
+          ...updateArgs,
+          'locked_by',
+          owner,
+          'seq',
+          this.t.checkpoints,
+          'run_id',
+          runId,
+          'seq',
+          ...waitSeqs,
+          'status',
+        ] as never[],
+      )) as unknown;
+      const [done] = rawRows(result);
+      if (!done) return { applied: false, released: false, settledSeqs: [] };
+      return {
+        applied: true,
+        released: Number(done.released) === 1,
+        settledSeqs: parseSeqList(done.settled),
+      };
+    }
+    const header = (await client.rawQuery(update, updateArgs as never[])) as unknown;
+    if (mysqlAffected(header) !== 1) return { applied: false, released: false, settledSeqs: [] };
+    const [after] = rawRows(
+      (await client.rawQuery(`select ?? as locked_by, ${settled} as settled from ?? where ?? = ?`, [
+        'locked_by',
+        'seq',
+        'seq',
+        this.t.checkpoints,
+        'run_id',
+        runId,
+        'seq',
+        ...waitSeqs,
+        'status',
+        this.t.runs,
+        'id',
+        runId,
+      ] as never[])) as unknown,
+    );
+    return {
+      applied: true,
+      released: after?.locked_by !== owner,
+      settledSeqs: parseSeqList(after?.settled),
+    };
+  }
+
+  /**
+   * The dialects the one-statement run writes take off the Postgres hot path: `mysql`, or `sqlite`
+   * for every SQLite client Lucid has. Anything else (a Postgres connection being debugged or in a
+   * transaction included) keeps the general path.
+   */
+  private oneStatementDialect(): 'mysql' | 'sqlite' | undefined {
+    const name = this.client().dialect.name as string;
+    if (name === 'mysql') return 'mysql';
+    if (name === 'better-sqlite3' || name === 'sqlite3' || name === 'libsql') return 'sqlite';
+    return undefined;
   }
 
   async releaseRunLockUnlessWakeRequested(runId: string, owner: string): Promise<boolean> {
@@ -2725,6 +2895,45 @@ function locksRows(client: Client): boolean {
 }
 
 /** Knex `.update()` / `.delete()` return the affected row count as a number across dialects. */
+/**
+ * Run the UPDATE `query` (built, not yet run) as `UPDATE … RETURNING *` on SQLite, whose Lucid
+ * builder resolves an update to its row count, and resolve the rows it wrote.
+ */
+async function updateReturning(
+  client: Client,
+  query: { toSQL(): { toNative(): { sql: string; bindings: unknown } } },
+): Promise<Array<Record<string, unknown>>> {
+  const { sql, bindings } = query.toSQL().toNative();
+  return rawRows(await client.rawQuery(`${sql} returning *`, bindings as never[]));
+}
+
+/** The rows of a raw query's result, whatever the driver's shape (`pg`, `mysql2`, SQLite). */
+function rawRows(result: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(result)) {
+    // mysql2: `[rows, fields]`; SQLite: the rows.
+    const [first] = result;
+    if (Array.isArray(first)) return first as Array<Record<string, unknown>>;
+    return result as Array<Record<string, unknown>>;
+  }
+  const rows = (result as { rows?: unknown } | null)?.rows;
+  return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : [];
+}
+
+/** The affected rows of a raw `mysql2` write (`[ResultSetHeader, …]`). */
+function mysqlAffected(result: unknown): number {
+  const header = (Array.isArray(result) ? result[0] : result) as { affectedRows?: number } | null;
+  return Number(header?.affectedRows ?? 0);
+}
+
+/** A comma-separated seq list (`group_concat`) as numbers; none for `null`. */
+function parseSeqList(value: unknown): number[] {
+  if (value == null || value === '') return [];
+  return String(value)
+    .split(',')
+    .map(Number)
+    .sort((a, b) => a - b);
+}
+
 function rowsAffected(result: unknown): number {
   if (typeof result === 'number') return result;
   if (Array.isArray(result)) return result.length;
