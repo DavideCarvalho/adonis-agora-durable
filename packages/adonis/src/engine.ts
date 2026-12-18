@@ -377,6 +377,15 @@ export type SingletonLimit = (key: string, input: unknown) => number | Promise<n
  */
 export type TrackStepStart = boolean | { afterMs: number };
 
+/**
+ * The token prefix of every `ctx.waitForRun` waiter on `runId` or on the earlier runs of its
+ * continue-as-new chain (every run of a chain shares the first one's id as a prefix).
+ */
+function runWaitChainPrefix(runId: string): string {
+  const first = chainPredecessorsOf(runId)[0];
+  return first !== undefined ? `${RUN_WAIT_TOKEN_PREFIX}${first}` : runWaitPrefix(runId);
+}
+
 /** A turn's end, as {@link WorkflowEngine} writes it with {@link StateStore.settleTurn}. */
 interface TurnEnd {
   /** The run holds no singleton slot (its terminal write has no admission marker to drop). */
@@ -1267,6 +1276,11 @@ export class WorkflowEngine {
   private readonly turnEnds = new Map<string, TurnEnd>();
   /** Runs whose terminal write left their lifecycle owed set unresolved (see withLifecycleMarker). */
   private readonly unresolvedSettles = new Set<string>();
+  /**
+   * What a run's terminal write found of the waiters its settle notifies (see
+   * {@link SettleTurnOptions.waiterProbe}): none means the notify needs no lookup.
+   */
+  private readonly turnWaiters = new Map<string, { token: boolean; prefix: boolean }>();
   /** Whether a run's terminal write found a wake requested (see {@link TurnSettle.woken}). */
   private readonly turnWoken = new Map<string, boolean>();
   /** Runs whose `pending` → `running` flip {@link StateStore.beginTurn} made for this turn. */
@@ -3488,11 +3502,14 @@ export class WorkflowEngine {
     }
     // The turn that settled the run still holds its lease: publish once it let go.
     const turns = [...this.inflight].filter(([, runId]) => runId === event.runId).map(([p]) => p);
-    void (async () => {
-      await Promise.allSettled(turns);
-      const run = await this.store.getRun(event.runId);
-      if (run) await this.publishSettled(run);
-    })().catch(() => undefined);
+    // Tracked: `drain()` waits for the publish's writes (its lifecycle lease and tags).
+    this.trackEffect(
+      (async () => {
+        await Promise.allSettled(turns);
+        const run = await this.store.getRun(event.runId);
+        if (run) await this.publishSettled(run);
+      })().catch(() => undefined),
+    );
   }
 
   /**
@@ -4101,14 +4118,14 @@ export class WorkflowEngine {
    */
   private notifyRunWaiters(runId: string, workflow: string | undefined): void {
     if (workflow?.startsWith('__')) return;
+    // The terminal write found no waiter on the chain: nothing to list ({@link sweepRunWaits} still
+    // covers a waiter that registers after it).
+    if (this.turnWaiters.get(runId)?.prefix === false) return;
     void (async () => {
       const predecessors = chainPredecessorsOf(runId);
       const targets = new Set([runId, ...predecessors]);
       // Every run of a chain shares the first one's id as a prefix.
-      const prefix =
-        predecessors[0] !== undefined
-          ? `${RUN_WAIT_TOKEN_PREFIX}${predecessors[0]}`
-          : runWaitPrefix(runId);
+      const prefix = runWaitChainPrefix(runId);
       const waiters = (await this.store.listSignalWaiters(prefix)).filter((w) =>
         targets.has(runWaitTargetOf(w) ?? ''),
       );
@@ -5413,15 +5430,12 @@ export class WorkflowEngine {
       return { runId, status: run.status, output: run.output, error: run.error };
     }
     // Namespace guard: release the lock and bail when this run belongs to a different worker pool.
-    // Piggybacked on the existing store.getRun above — no extra async step on the happy path. An
-    // undefined namespace (a store row created before the field existed) is treated as "belongs to
-    // everyone" for back-compat: don't skip it. An operator (this.namespace undefined) belongs to
-    // every namespace too, so the guard never applies to it — that is the whole point of the topology.
-    if (
-      this.namespace !== undefined &&
-      run.namespace !== undefined &&
-      run.namespace !== this.namespace
-    ) {
+    // Piggybacked on the existing read — no extra async step on the happy path. An operator
+    // (this.namespace undefined) belongs to every namespace, so the guard never applies to it — that
+    // is the whole point of the topology.
+    // 2.0: a run without a namespace is a `default` run (1.x let every namespace run it; the 2.0
+    // migration backfills the column).
+    if (this.namespace !== undefined && !namespaceMatches(run.namespace, this.namespace)) {
       await this.store.releaseRunLock(runId, this.instanceId);
       throw new NamespaceMismatch();
     }
@@ -6323,7 +6337,13 @@ export class WorkflowEngine {
     // The lease, the start and the history in one round trip; the run read with it is handed to the
     // turn (see `claimedRuns`). Every status is leased, as `tryLockRun` did: a finished run's turn
     // only reports its status.
-    const leased = await this.beginTurnFor(runId, undefined);
+    let leased = await this.beginTurnFor(runId, undefined);
+    // Held by a lifecycle publish of the settled run (a retry landing right after its settle): wait
+    // for that publish to let go, as a turn does (see lockRunPastLifecyclePublish), then read the run.
+    if (!leased && (await this.lockRunPastLifecyclePublish(runId, this.clock()))) {
+      leased = await this.store.getRun(runId);
+      if (!leased) await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
+    }
     if (!leased) {
       // A wake (not a start) that lost the lease race may postdate the holder's snapshot. A run of
       // another namespace is not leased either, and is skipped without asking for a wake.
@@ -7113,7 +7133,10 @@ export class WorkflowEngine {
     completion: Completion<unknown>,
     childId?: string,
   ): Promise<void> {
-    let waiter: SignalWaiter | null | undefined;
+    // The terminal write found no waiter on the token: nothing to take (a waiter registered since is
+    // taken by `signal` below, which looks again before it buffers).
+    let waiter: SignalWaiter | null | undefined =
+      childId !== undefined && this.turnWaiters.get(childId)?.token === false ? null : undefined;
     for (let attempt = 1; ; attempt += 1) {
       try {
         if (waiter === undefined) waiter = await this.store.takeSignalWaiter(token);
@@ -8017,6 +8040,7 @@ export class WorkflowEngine {
       if (this.turnServedWakes.get(run.id) === served) this.turnServedWakes.delete(run.id);
       this.turnSettledFans.delete(run.id);
       this.turnWoken.delete(run.id);
+      this.turnWaiters.delete(run.id);
     }
   }
 
@@ -8235,8 +8259,17 @@ export class WorkflowEngine {
     const settled = await this.store.settleTurn(run.id, this.instanceId, expected, patch, {
       release: kind === 'terminal' ? 'always' : 'unlessWakeRequested',
       ...(kind === 'suspend' && end.waitSeqs?.length ? { waitSeqs: end.waitSeqs } : {}),
+      ...(kind === 'terminal'
+        ? {
+            waiterProbe: {
+              token: `${CHILD_TOKEN_PREFIX}${run.id}`,
+              prefix: runWaitChainPrefix(run.id),
+            },
+          }
+        : {}),
       slotFree: end.slotFree,
     });
+    if (settled.applied && settled.waiters) this.turnWaiters.set(run.id, settled.waiters);
     if (settled.applied) {
       end.done = true;
       end.released = settled.released;

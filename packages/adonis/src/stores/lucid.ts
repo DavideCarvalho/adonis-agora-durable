@@ -503,12 +503,21 @@ export class LucidStateStore implements StateStore {
     const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
     const statusList = pg ? '= any(?)' : `in (${expectedStatuses.map(() => '?').join(', ')})`;
     const seqList = pg ? '= any(?)' : `in (${waitSeqs.map(() => '?').join(', ')})`;
+    const probe = opts.waiterProbe;
+    const waitersT = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
+    // The prefix test uses the index either way: `LIKE` over `varchar_pattern_ops` on Postgres, a
+    // byte-wise range on SQLite (whose `LIKE` ignores case).
+    const probeSql = probe
+      ? pg
+        ? `, exists(select 1 from ${waitersT} as w where w."token" = ?) as "w_token", exists(select 1 from ${waitersT} as w where w."token" like ? escape '!') as "w_prefix"`
+        : `, exists(select 1 from ${waitersT} as w where w."token" = ?) as "w_token", exists(select 1 from ${waitersT} as w where w."token" >= ? and w."token" < ?) as "w_prefix"`
+      : '';
     const settledSql = waitSeqs.length
       ? pg
         ? `, (select coalesce(array_agg(c."seq"), '{}') from ${quotedTable(this.schema, DURABLE_TABLES.checkpoints)} as c where c."run_id" = ? and c."seq" ${seqList} and c."status" in ('completed', 'failed')) as "settled"`
         : `, (select group_concat(c."seq") from ${quotedTable(this.schema, DURABLE_TABLES.checkpoints)} as c where c."run_id" = ? and c."seq" ${seqList} and c."status" in ('completed', 'failed')) as "settled"`
       : '';
-    const sql = `update ${quotedTable(this.schema, DURABLE_TABLES.runs)} set ${set}${keys.length ? ', ' : ''}"locked_by" = case when "locked_by" = ?${keepPg} then null else "locked_by" end, "locked_until" = case when "locked_by" = ?${keepPg} then null else "locked_until" end where "id" = ? and "status" ${statusList} returning ("locked_by" is null or "locked_by" <> ?) as "released", ("wake_requested_at" is not null) as "woken"${settledSql}`;
+    const sql = `update ${quotedTable(this.schema, DURABLE_TABLES.runs)} set ${set}${keys.length ? ', ' : ''}"locked_by" = case when "locked_by" = ?${keepPg} then null else "locked_by" end, "locked_until" = case when "locked_by" = ?${keepPg} then null else "locked_until" end where "id" = ? and "status" ${statusList} returning ("locked_by" is null or "locked_by" <> ?) as "released", ("wake_requested_at" is not null) as "woken"${settledSql}${probeSql}`;
     const bindings: unknown[] = [
       ...keys.map((k) => row[k]),
       owner,
@@ -517,6 +526,12 @@ export class LucidStateStore implements StateStore {
       ...(pg ? [expectedStatuses] : expectedStatuses),
       owner,
       ...(waitSeqs.length ? [runId, ...(pg ? [waitSeqs] : waitSeqs)] : []),
+      ...(probe
+        ? pg
+          ? [probe.token, `${escapeLike(probe.prefix)}%`]
+          : // Byte-wise, the largest code point's UTF-8 is past every string starting with `prefix`.
+            [probe.token, probe.prefix, `${probe.prefix}${String.fromCodePoint(0x10ffff)}`]
+        : []),
     ];
     const hot = pg ? this.hot() : undefined;
     const raw = pg ? undefined : this.raw();
@@ -536,6 +551,7 @@ export class LucidStateStore implements StateStore {
       released: truthy(got.released),
       settledSeqs: parseSeqList(got.settled),
       woken: truthy(got.woken),
+      ...(probe ? { waiters: { token: truthy(got.w_token), prefix: truthy(got.w_prefix) } } : {}),
     };
   }
 

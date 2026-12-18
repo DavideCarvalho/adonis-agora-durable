@@ -361,7 +361,14 @@ export class InMemoryStateStore implements StateStore {
       if (status === 'completed' || status === 'failed') settledSeqs.push(seq);
     }
     const woken = this.runs.get(runId)?.wakeRequestedAt !== undefined;
-    return { applied: true, released, settledSeqs, woken };
+    const probe = opts.waiterProbe;
+    const waiters = probe
+      ? {
+          token: this.signalWaiters.has(probe.token),
+          prefix: [...this.signalWaiters.keys()].some((t) => t.startsWith(probe.prefix)),
+        }
+      : undefined;
+    return { applied: true, released, settledSeqs, woken, ...(waiters ? { waiters } : {}) };
   }
 
   async pullRunWakesIn(runIds: string[], wakeAt: number): Promise<void> {

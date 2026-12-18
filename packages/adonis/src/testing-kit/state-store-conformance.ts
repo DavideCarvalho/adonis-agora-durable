@@ -1309,6 +1309,43 @@ export function runStateStoreContract(name: string, makeStore: StateStoreFactory
       expect((await store.getRun('r1'))?.lockedBy).toBeUndefined();
     });
 
+    t('settleTurn reports the waiters it was asked to probe (when the store probes)', async () => {
+      await store.createRun(run({ status: 'running' }));
+      await store.tryLockRun('r1', 'a', 5_000, 1_000);
+      await store.putSignalWaiter({ token: 'child:r1', runId: 'p', seq: 3 });
+      await store.putSignalWaiter({ token: 'runwait:r1#w1#0', runId: 'w1', seq: 0 });
+      await store.putSignalWaiter({ token: 'runwait:r10#w2#0', runId: 'w2', seq: 0 });
+      const done = await store.settleTurn(
+        'r1',
+        'a',
+        ['running'],
+        { status: 'completed' },
+        {
+          release: 'always',
+          slotFree: true,
+          waiterProbe: { token: 'child:r1', prefix: 'runwait:r1#' },
+        },
+      );
+      if (done.waiters !== undefined) {
+        expect(done.waiters).toEqual({ token: true, prefix: true });
+      }
+      await store.createRun(run({ id: 'r2', status: 'running' }));
+      const none = await store.settleTurn(
+        'r2',
+        'a',
+        ['running'],
+        { status: 'completed' },
+        {
+          release: 'always',
+          slotFree: true,
+          waiterProbe: { token: 'child:r2', prefix: 'runwait:r2#' },
+        },
+      );
+      if (none.waiters !== undefined) {
+        expect(none.waiters).toEqual({ token: false, prefix: false });
+      }
+    });
+
     t('settleTurn drops the singleton admission marker of a terminal settle', async () => {
       await store.createRun(
         run({

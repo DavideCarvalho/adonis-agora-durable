@@ -240,8 +240,11 @@ describe('a finished run with no parent', () => {
     await engine.start('wf', {}, 'root');
     await engine.drain(5_000);
     expect((await getRun('root'))?.status).toBe('completed');
+    // 2.0: the terminal write already reported no `child:root` waiter (`settleTurn`'s waiter probe),
+    // so the parent delivery takes nothing; when a store does not probe, it takes once. Either way,
+    // the finished run is not read again after that.
     const lookedForParent = calls.indexOf('takeSignalWaiter:child:root');
-    expect(lookedForParent).toBeGreaterThanOrEqual(0);
+    expect(calls.filter((c) => c === 'takeSignalWaiter:child:root').length).toBeLessThanOrEqual(1);
     expect(calls.slice(lookedForParent + 1)).not.toContain('getRun:root');
   });
 });

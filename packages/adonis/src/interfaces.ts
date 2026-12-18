@@ -451,6 +451,11 @@ export interface SettleTurnOptions {
   waitSeqs?: readonly number[] | undefined;
   /** The run holds no singleton slot: a terminal settle has no admission marker to drop. */
   slotFree?: boolean | undefined;
+  /**
+   * Report, from the same write, whether a signal waiter exists on `token` and whether any exists
+   * whose token starts with `prefix` (see {@link TurnSettle.waiters}). Optional to honour.
+   */
+  waiterProbe?: { token: string; prefix: string } | undefined;
 }
 
 /** The outcome of {@link StateStore.settleTurn}. */
@@ -466,6 +471,8 @@ export interface TurnSettle {
    * reasons kept to clean up.
    */
   woken?: boolean | undefined;
+  /** {@link SettleTurnOptions.waiterProbe}'s answer, when the store read it (else `undefined`). */
+  waiters?: { token: boolean; prefix: boolean } | undefined;
 }
 
 /** What {@link StateStore.beginTurn} does besides taking the lease. */
