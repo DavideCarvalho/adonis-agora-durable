@@ -3527,7 +3527,16 @@ export class WorkflowEngine {
     let delayMs = 10;
     for (;;) {
       const held = await this.store.getRun(runId);
-      if (!held?.lockedBy?.includes(LIFECYCLE_LEASE_MARK) || Date.now() >= giveUpAt) return false;
+      if (!held || Date.now() >= giveUpAt) return false;
+      // Let go of between the refused take and this read (a lifecycle publish is short): take it now.
+      const free = held.lockedBy === undefined || (held.lockedUntil ?? 0) <= this.clock();
+      if (free) {
+        const now = this.clock();
+        if (await this.store.tryLockRun(runId, this.instanceId, now + this.leaseMs, now))
+          return true;
+        continue;
+      }
+      if (!held.lockedBy?.includes(LIFECYCLE_LEASE_MARK)) return false;
       await new Promise((r) => setTimeout(r, delayMs));
       delayMs = Math.min(delayMs * 2, 250);
       const now = this.clock();
@@ -5452,7 +5461,7 @@ export class WorkflowEngine {
     if (!registered) throw new WorkflowNotRegistered(run.workflow, run.workflowVersion);
     return this.track(
       runId,
-      this.inRunTenant(run, () => this.execute(run, registered.fn)),
+      this.inRunTenant(run, () => this.execute(run, registered.fn, allowFailed)),
     );
   }
 
@@ -7907,7 +7916,7 @@ export class WorkflowEngine {
     return engineInternal.run(false, () => tenancy.run(tenant, fn));
   }
 
-  private async execute(run: WorkflowRun, fn: WorkflowFn): Promise<RunResult> {
+  private async execute(run: WorkflowRun, fn: WorkflowFn, allowFailed = false): Promise<RunResult> {
     const registered = this.workflows.get(versionKey(run.workflow, run.workflowVersion));
     // Hold the lease for the WHOLE execution — whatever path got us here (leased sweep, a signal, a
     // remote result, a dashboard action). The leased sweeps already own it; the event-driven paths
@@ -7931,7 +7940,7 @@ export class WorkflowEngine {
       // history, in the same step), never on that earlier read. A run another instance's turn
       // finished in between is reported, not run again.
       const fresh = await this.beginTurnFor(run.id, FINISHED_STATUSES);
-      if (fresh && fresh.status === 'failed' && run.status !== 'failed') {
+      if (fresh && fresh.status === 'failed' && run.status !== 'failed' && !allowFailed) {
         // Failed by another turn since `run` was read: only an explicit retry runs a failed run.
         this.turnHistory.delete(run.id);
         this.turnStarted.delete(run.id);
@@ -7951,7 +7960,12 @@ export class WorkflowEngine {
           return refused;
         }
         const current = await this.store.getRun(run.id);
-        if (!current || (isTerminalRun(current.status) && current.status !== run.status)) {
+        if (
+          !current ||
+          (isTerminalRun(current.status) &&
+            current.status !== run.status &&
+            !(current.status === 'failed' && allowFailed))
+        ) {
           this.turnHistory.delete(run.id);
           await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
           return {

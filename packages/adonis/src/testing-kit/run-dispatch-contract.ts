@@ -472,10 +472,9 @@ function composedSettleTurn(
     if (!applied) return { applied: false, released: false, settledSeqs: [] };
     let released = true;
     if (opts.release === 'always') await store.releaseRunLock(runId, owner);
-    else
-      released = store.releaseRunLockUnlessWakeRequested
-        ? await store.releaseRunLockUnlessWakeRequested(runId, owner)
-        : (await store.releaseRunLock(runId, owner), true);
+    else if (store.releaseRunLockUnlessWakeRequested) {
+      released = await store.releaseRunLockUnlessWakeRequested(runId, owner);
+    } else await store.releaseRunLock(runId, owner);
     const settledSeqs: number[] = [];
     for (const seq of new Set(opts.waitSeqs ?? [])) {
       const status = (await inner.getCheckpoint(runId, seq))?.status;

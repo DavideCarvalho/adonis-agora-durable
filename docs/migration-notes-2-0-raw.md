@@ -89,6 +89,14 @@ Nothing here is released or versioned.
   buffers, and `sweepRunWaits` re-checks `waitForRun` waiters.
 - The live lifecycle publish is now tracked by `drain()` (1.x fired it and forgot it; it could write
   the run's tags after `drain` returned).
+- `execute()` takes `allowFailed` from the resume that drives it: an explicit retry (`resume`) whose
+  earlier read predates the run's failure still runs the run, instead of reporting `failed`.
+- `lockRunPastLifecyclePublish` (the lease a turn takes past a lifecycle publish) retries when the
+  publish let go between its refused take and its read. 1.x gave up and reported the turn as refused
+  (an explicit `resume` right after a failure could come back `failed`). The race was pre-existing;
+  2.0's extra lifecycle publishes for unresolved settles made it frequent enough to show up as a
+  ~25% flake of the "runs the engine end-to-end durably" conformance case on Postgres with prepared
+  statements (0 failures in 25 runs after the fix).
 - An in-process pickup (`runOne`/run queue) whose `beginTurn` is refused because a lifecycle publish
   holds the settled run's lease (a retry landing right after the settle) waits for that publish, as a
   turn does, instead of dropping the pickup.

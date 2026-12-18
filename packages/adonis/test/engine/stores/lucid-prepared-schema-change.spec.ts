@@ -61,9 +61,9 @@ describe.skipIf(postgres.length === 0).each(postgres)(
 
         // Prepare every hot read on every pooled connection: several of each in flight at once, more
         // than the pool holds, so each connection runs (and prepares) them.
-        const reads = async (round: number) => {
+        const reads = async (_round: number) => {
           await Promise.all(
-            Array.from({ length: 6 }, async (_, i) => {
+            Array.from({ length: 6 }, async () => {
               expect((await store.getRun('r1'))?.id).toBe('r1');
               // (`beginTurn` is not among them: 2.0 requires the 2.0 schema, every column present.)
               expect((await store.getCheckpoint('r1', 0))?.name).toBe('charge');

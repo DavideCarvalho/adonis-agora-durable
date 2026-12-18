@@ -442,10 +442,9 @@ export class LucidStateStore implements StateStore {
     ) {
       const applied = await this.updateRunIf(runId, expectedStatuses, patch);
       if (!applied) return { applied, released: false, settledSeqs: [] };
-      const released =
-        opts.release === 'always'
-          ? (await this.releaseRunLock(runId, owner), true)
-          : await this.releaseRunLockUnlessWakeRequested(runId, owner);
+      let released = true;
+      if (opts.release === 'always') await this.releaseRunLock(runId, owner);
+      else released = await this.releaseRunLockUnlessWakeRequested(runId, owner);
       return { applied, released, settledSeqs: await this.settledAmong(runId, waitSeqs) };
     }
     // A terminal settle that names its tags drops the admission marker from them, as `releaseSlot`.
