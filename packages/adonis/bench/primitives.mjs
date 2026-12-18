@@ -17,7 +17,7 @@
  *
  * Env: BENCH_DIALECT (pg | mysql | sqlite, default pg), DURABLE_PG_URL, DURABLE_MYSQL_URL
  * (`mysql://user:pass@host:port`), BENCH_SQLITE (a file path; default a fresh file under ~/.cache/durable-perf-a, WAL, removed on exit),
- * BENCH_POOL (10), BENCH_CONC (concurrent starters, 16), BENCH_ROOT (another checkout's
+ * BENCH_TIMER_HORIZON (`timerWakeHorizonMs`), BENCH_POOL (10), BENCH_CONC (concurrent starters, 16), BENCH_ROOT (another checkout's
  * `packages/adonis`, built: A/B), BENCH_SQL_LOG=1 (statements by text), BENCH_JSON=1 (print only the
  * JSON line), BENCH_WAIT=1 (a starter waits for its run before starting the next). Statements are counted on the Knex client's `query` event, the same on every dialect
  * (transaction `BEGIN`/`COMMIT` included). Not part of the suite.
@@ -135,7 +135,14 @@ db.connection()
     }
   });
 
-const engine = new WorkflowEngine({ store: new LucidStateStore(db), reconcileMs: 60_000 });
+const engine = new WorkflowEngine({
+  store: new LucidStateStore(db),
+  reconcileMs: 60_000,
+  // BENCH_TIMER_HORIZON=0 turns the in-process timer wakes off (builds that have them).
+  ...(process.env.BENCH_TIMER_HORIZON !== undefined
+    ? { timerWakeHorizonMs: Number(process.env.BENCH_TIMER_HORIZON) }
+    : {}),
+});
 engine.register('empty', '1', async () => 1);
 engine.register('local', '1', async (ctx) => {
   let last = 0;
