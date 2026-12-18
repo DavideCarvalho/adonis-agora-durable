@@ -57,6 +57,8 @@ async function makeTransport(id, opts = {}, db) {
 }
 
 const role = process.argv[2];
+// A child whose parent died (a failed run throws there) exits too, instead of holding its pipes open.
+if (role === '--worker' || role === '--engine') process.on('disconnect', () => process.exit(1));
 if (role === '--worker') {
   const wdb = TRANSPORT === 'db' ? await openDb(NAME, POOL) : undefined;
   const wsql = wdb ? countStatements(wdb) : undefined;
