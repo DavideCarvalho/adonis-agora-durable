@@ -906,7 +906,9 @@ export class LucidStateStore implements StateStore {
     const settled =
       client.dialect.name === 'postgres'
         ? await settleResultsReturningPg(client, this.hot(), this.schema, live)
-        : await this.settleResultsPlain(live);
+        : this.oneStatementDialect() === 'sqlite'
+          ? await settleResultsReturningSqlite(client, this.t.checkpoints, this.t.runs, live)
+          : await this.settleResultsPlain(live);
     const out: (SettledStepResult | null)[] = [];
     let k = 0;
     for (let i = 0; i < results.length; i += 1) {
@@ -932,24 +934,43 @@ export class LucidStateStore implements StateStore {
   ): Promise<Map<string, SettledStepResult>> {
     const out = new Map<string, SettledStepResult>();
     const client = this.client();
-    const runRows = (await client
-      .from(this.t.runs)
-      .whereIn('id', [...new Set(results.map((r) => r.runId))])
-      .select('id', 'status', 'wake_at')) as Array<Pick<RunRow, 'id' | 'status' | 'wake_at'>>;
-    const runs = new Map(runRows.map((row) => [row.id, row]));
+    // What the result does not carry keeps its stored value, so the rows are read first, each with
+    // its run's status and wake: one joined read (a run without the row settles nothing either way).
+    const byRun = new Map<string, number[]>();
+    for (const r of results) byRun.set(r.runId, [...(byRun.get(r.runId) ?? []), r.seq]);
+    const runs = new Map<string, Pick<RunRow, 'status' | 'wake_at'>>();
+    const stored = new Map<string, StepCheckpoint>();
+    const groups = [...byRun];
+    for (let at = 0; at < groups.length; at += SETTLE_READ_RUNS) {
+      const rows = (await client
+        .from(`${this.t.checkpoints} as c`)
+        .join(`${this.t.runs} as r`, 'r.id', 'c.run_id')
+        .where((w) => {
+          for (const [runId, seqs] of groups.slice(at, at + SETTLE_READ_RUNS)) {
+            w.orWhere((one) => {
+              one.where('c.run_id', runId).whereIn('c.seq', seqs);
+            });
+          }
+        })
+        .select(
+          ...CHECKPOINT_COLUMNS_BUT_INPUT.map((c) => `c.${c}`),
+          'r.status as run_status',
+          'r.wake_at as run_wake_at',
+        )) as Array<CheckpointRow & { run_status: string; run_wake_at: unknown }>;
+      for (const row of rows) {
+        runs.set(row.run_id, { status: row.run_status, wake_at: row.run_wake_at } as Pick<
+          RunRow,
+          'status' | 'wake_at'
+        >);
+        const { run_status: _status, run_wake_at: _wake, ...cpRow } = row;
+        const cp = rowToCheckpoint(cpRow as CheckpointRow);
+        stored.set(checkpointKey(cp.runId, cp.seq), cp);
+      }
+    }
     const settleable = results.filter((r) =>
       SETTLEABLE_RUN_STATUSES.includes(runs.get(r.runId)?.status as RunStatus),
     );
     if (settleable.length === 0) return out;
-    // What the result does not carry keeps its stored value, so the rows are read first.
-    const stored = new Map<string, StepCheckpoint>();
-    const byRun = new Map<string, number[]>();
-    for (const r of settleable) byRun.set(r.runId, [...(byRun.get(r.runId) ?? []), r.seq]);
-    for (const [runId, seqs] of byRun) {
-      for (const cp of await this.getCheckpointsForSettle(runId, seqs)) {
-        stored.set(checkpointKey(cp.runId, cp.seq), cp);
-      }
-    }
     const settlements = settleable.flatMap((r): StepSettlement[] => {
       const cp = stored.get(checkpointKey(r.runId, r.seq));
       if (!cp) return [];
@@ -2424,6 +2445,8 @@ const RUN_VALUE_SCAN_COLUMNS = [
  */
 /** Most seqs one `IN (...)` read of checkpoints carries. */
 const CHECKPOINT_BATCH = 500;
+/** Runs per joined read of {@link LucidStateStore.settleResultsIfPending}'s plain path. */
+const SETTLE_READ_RUNS = 100;
 /** Most checkpoint rows one multi-row upsert writes (kept under every dialect's bind limit). */
 const CHECKPOINT_UPSERT_BATCH = 200;
 
@@ -2795,6 +2818,73 @@ async function settleResultsReturningPg(
       run: {
         status: row.run_status as RunStatus,
         wakeAt: row.run_wake_at == null ? undefined : Number(row.run_wake_at),
+      },
+    });
+  }
+  return out;
+}
+
+/**
+ * {@link LucidStateStore.settleResultsIfPending} on SQLite: what {@link settleResultsReturningPg}
+ * does, as one `UPDATE … RETURNING` per result (SQLite has no `UPDATE … FROM (VALUES …)` of a batch
+ * with the joined run in its RETURNING): the run's status is checked in the statement and read back,
+ * with its `wake_at`, by subqueries. A single writer: nothing commits between the check and the read.
+ */
+async function settleResultsReturningSqlite(
+  client: Client,
+  checkpointsTable: string,
+  runsTable: string,
+  results: StepResultSettlement[],
+): Promise<Map<string, SettledStepResult>> {
+  const cols = CHECKPOINT_COLUMNS_BUT_INPUT.map(() => '??').join(', ');
+  const statuses = SETTLEABLE_RUN_STATUSES.map(() => '?').join(', ');
+  const sql = `update ?? set
+      status = ?,
+      output = case when ? = 'completed' then ? else output end,
+      error = ?,
+      events = case when ? then ? else events end,
+      started_at = coalesce(?, started_at),
+      finished_at = ?,
+      wake_at = null
+    where run_id = ? and seq = ? and status = 'pending'
+      and exists (select 1 from ?? where id = ? and status in (${statuses}))
+    returning ${cols}, (select status from ?? where id = ?) as run_status,
+      (select wake_at from ?? where id = ?) as run_wake_at`;
+  const out = new Map<string, SettledStepResult>();
+  for (const r of results) {
+    const row = settlementToRow({ ...r, startedAt: r.startedAt ?? new Date(0) });
+    const [written] = rawRows(
+      await client.rawQuery(sql, [
+        checkpointsTable,
+        r.status,
+        r.status,
+        r.status === 'completed' ? row.output : null,
+        row.error,
+        r.events !== undefined ? 1 : 0,
+        row.events,
+        r.startedAt ? row.started_at : null,
+        row.finished_at,
+        r.runId,
+        r.seq,
+        runsTable,
+        r.runId,
+        ...SETTLEABLE_RUN_STATUSES,
+        ...CHECKPOINT_COLUMNS_BUT_INPUT,
+        runsTable,
+        r.runId,
+        runsTable,
+        r.runId,
+      ] as never[]),
+    ) as unknown as Array<
+      CheckpointRow & { run_status: string; run_wake_at: string | number | null }
+    >;
+    if (!written) continue;
+    const checkpoint = rowToCheckpoint(written);
+    out.set(checkpointKey(checkpoint.runId, checkpoint.seq), {
+      checkpoint,
+      run: {
+        status: written.run_status as RunStatus,
+        wakeAt: written.run_wake_at == null ? undefined : Number(written.run_wake_at),
       },
     });
   }
