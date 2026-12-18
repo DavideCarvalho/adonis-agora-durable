@@ -50,45 +50,48 @@ much.
 
 ### 1. Turn start: lease + start + history in one statement
 
-`StateStore.beginTurn(runId, owner, leaseUntil, now, { history })` replaces `tryLockRunAndGet`,
-the `pending` → `running` compare-and-set (`markStarted`), and the history read
-(`listCheckpointsForReplay`):
+`StateStore.beginTurn(runId, owner, leaseUntil, now, { startWorkflows, history, skipStatuses,
+namespaces })` replaces `tryLockRunAndGet`, the `pending` → `running` compare-and-set
+(`markStarted`) and the history read. On Postgres:
 
 ```sql
 with prev as (select id, status from runs where id = $1 for update)
 update runs r set locked_by = $2, locked_until = $3,
-       status = case when r.status = 'pending' then 'running' else r.status end,
-       updated_at = case when r.status = 'pending' then $5 else r.updated_at end
+       status     = case when r.status = 'pending' and r.workflow || chr(31) || r.workflow_version = any($4)
+                         then 'running' else r.status end,
+       updated_at = case when … then $now else r.updated_at end
 from prev
-where r.id = prev.id and (r.locked_until is null or r.locked_until <= $4)
-  and r.status not in ('completed','failed','cancelled','dead')
+where r.id = prev.id and (r.locked_until is null or r.locked_until <= $now)
+  and not (r.status = any($skip)) [and coalesce(r.namespace, 'default') = any($ns)]
 returning r.*, prev.status as prev_status,
-  (select json_agg(c order by c.seq) from checkpoints c where c.run_id = r.id) as history
+  case when $history then (select json_agg(… order by seq) from checkpoints c where c.run_id = r.id) end,
+  case when $history then greatest(max checkpoint seq, max waiter seq) end as frontier
 ```
 
-The history is aggregated only when the engine has no warm (sticky) continuation for the run. The
-engine learns from `prev_status` whether this turn started the run (so it emits `run.started`).
-A singleton run's start tag is still written by the admission gate, which singleton runs already
-go through. Saves 2–3 statements per turn.
+* The start happens only for runs of workflows the caller runs in-process and that have no singleton
+  gate (`startWorkflows`), so a turn that cannot run the body (an unregistered workflow, a singleton
+  waiting for a slot) never leaves a `running` run without a body behind it. The engine learns from
+  `prev_status` whether it started the run, and emits `run.started`.
+* The history is aggregated only when no warm sticky continuation of the run is parked in this
+  process.
+* A turn that has to clear a wake request first (`wake_requested_at` set) drops the prefetched
+  history and re-reads it after the clear, because the stamp-before-read ordering of 1.x is what
+  makes a wake landing mid-turn visible.
 
-### 2. Terminal settle: outcome + slot release + lease release in one `UPDATE`
+### 2. Terminal settle: outcome + lease release in one `UPDATE`
 
-1.7 wraps every terminal write in a transaction that reads the run's tags `FOR UPDATE`, so that it
-can drop the singleton admission marker, and then releases the lease in a separate statement. 2.0
-computes the tag removal inside the `UPDATE` (only when the tags contain a singleton marker), and
-releases the lease in the same statement when it is still this instance's:
+1.7 wraps every terminal write in a transaction that reads the run's tags `FOR UPDATE` so that it
+can drop the singleton admission marker, then releases the lease in a separate statement.
+`StateStore.settleTurn(…, { release: 'always', slotFree })` writes the outcome and clears the lease
+(when it is still this instance's) in one `UPDATE`. The tag read is only needed for a run that holds
+a singleton slot. The engine knows that from the workflow's registration and the tags it read under
+the lease (`slotFree`), and only those runs keep the 1.x transaction. When the patch carries tags (a
+lifecycle marker), the admission markers are stripped from them before the write.
 
-```sql
-update runs set status = $1, output = $2, error = $3, updated_at = $4,
-  tags = case when tags like '%"singleton:%' then (… json minus markers …) else tags end,
-  locked_by = case when locked_by = $owner then null else locked_by end,
-  locked_until = case when locked_by = $owner then null else locked_until end
-where id = $id and status = any($eligible)
-returning wake_requested_at
-```
-
-It saves 4 statements per finished run on Postgres (`BEGIN`, `SELECT … FOR UPDATE`, `COMMIT`, and
-the release).
+The lease is released by the same statement that makes the run terminal, so it is free before
+`run.completed` is emitted. `execute()` now re-reads a run it leases on a path that did not read it
+under that lease, because a turn holding a stale `suspended` read could otherwise take the lease
+right after another instance's terminal write. 1.7 had the same window, only narrower.
 
 ### 3. Suspend: park + conditional release + race re-check in one statement
 
@@ -136,34 +139,80 @@ A run's attribute rows are deleted together with the run (every delete path alre
 the 2.0 migration removes orphans), so `createRun` no longer issues a defensive `DELETE` from the
 attributes table after each insert.
 
-### 6. Dropping 1.x compatibility paths
+### 6. Constant SQL on every dialect
 
-Probes and shims that exist only so that a 2.x engine can run on a pre-1.x or partially migrated
-schema are removed. The engine requires the 2.0 schema and checks for it once at boot
-(`durable_schema_meta`). Examples: probing for optional columns (`wake_requested_at`,
-`awaiting_decision_task_id`, …) before reads and writes, and the `undefined` namespace treated as
-"belongs to everyone".
+1.7 sent Postgres's hottest statements as constant SQL (`LucidPgHotPath`) and built everything else
+with Knex's query builder; Knex, Lucid's query runner and lodash were ~18% of an engine's active CPU
+in the profiles. 2.0 adds `LucidRawPath` for `better-sqlite3` (prepared statements cached per
+connection, run synchronously) and `mysql2`, and moves the per-step checkpoint upsert and the new
+turn statements onto it on all three dialects. Knex drops to ~3% of samples.
+
+### 7. Terminal write reports what the settle must notify
+
+The terminal `settleTurn` also answers, from the same statement, whether a `child:<id>` waiter or a
+`ctx.waitForRun` waiter exists, and whether a wake was ever requested. When the answer is no, the
+engine skips the parent-delivery take, the run-wait listing and the wake-reason scan (three reads per
+finished run in 1.7). A waiter that registers after the write is still found by the paths that
+already cover that window (`signal` takes a waiter before buffering; `sweepRunWaits`).
+
+## Measured outcome
+
+The full tables are in `packages/adonis/bench/results-2-0.md`. Each figure is the median of 5
+interleaved rounds per build, pinned to the same 4 CPUs as the database containers, 1.7 → 2.0:
+
+| | Postgres | MySQL 8.4 | SQLite (WAL) |
+| --- | --- | --- | --- |
+| 10 local steps, throughput (wf/s) | 131 → 240 | 48 → 86 | 202 → 635 (`local`), 245 → 802 (`parallel`) |
+| 10 local steps, statements / workflow | 43.8 → 15.4 (13.2 after the waiter probe) | 43.9 → 17.4 | 43.8 → 20.3 (with `BEGIN`/`COMMIT`) |
+| 10 local steps, engine CPU / workflow | 6.4 → 2.7 ms | 7.8 → 3.7 ms | 5.6 → 1.8 ms |
+| 10 local steps, one at a time: p50 latency | 42 → 18 ms | 112 → 52 ms | 4.4 → 1.0 ms |
+| step-to-step gap p50 (one at a time) | 3.1 → 1.2 ms | 8.8 → 3.8 ms | 0.27 → 0.03 ms |
+| empty run, statements | 13.8 → 3.5 | 13.9 → 7.3 | 13.8 → 8.4 |
+| 3 × `ctx.child`, statements | 97.8 → 54.0 | 101 → 67.3 | 101 → 88.3 |
+| dispatched `ctx.step` (BullMQ, 4 workers): SQL / step | 8.97 → 5.24 | – | – |
+
+## Per-dialect plan
+
+Each store method has one implementation per dialect. The engine is the same everywhere.
+
+| Transition | Postgres | SQLite (`better-sqlite3`) | MySQL 8 / MariaDB 10.5+ |
+| --- | --- | --- | --- |
+| `beginTurn` (lease + start + history + frontier) | one `WITH prev … FOR UPDATE` `UPDATE … RETURNING` with `json_agg` and `max(seq)` subqueries | one `BEGIN IMMEDIATE` transaction run synchronously on one connection: `SELECT status`, `UPDATE … RETURNING`, history `SELECT`, waiter `max(seq)`. One commit (one fsync) | `UPDATE` (lease + start; `LAST_INSERT_ID(expr)` reports the start, as there is no `RETURNING`) + one `SELECT` with `JSON_ARRAYAGG(JSON_OBJECT(…))` history and `max(seq)` |
+| `settleTurn` terminal | one `UPDATE … RETURNING` (`CASE` release, waiter probes, `woken`) | same statement (SQLite 3.35+ `RETURNING`) | one `UPDATE` (assignments ordered: `locked_until` before `locked_by`, since MySQL evaluates left to right) |
+| `settleTurn` suspend | one `UPDATE … RETURNING` with the settled-seqs subquery (`array_agg`) | same (`group_concat`) | `UPDATE` + one `SELECT locked_by, group_concat(seq)` |
+| local step | one upsert (`ON CONFLICT DO UPDATE`), no read past the frontier, no eager `running` row | same, prepared and synchronous | one `INSERT … ON DUPLICATE KEY UPDATE col = VALUES(col)` |
+| `createRun` | one `INSERT … ON CONFLICT DO NOTHING RETURNING` | one `INSERT … ON CONFLICT DO NOTHING` | `INSERT IGNORE`-style insert |
+| `sleep` / signal / child | the same transitions; each wake is `beginTurn` + body + `settleTurn` | same | same |
+
+Where a dialect cannot do it in one round trip, it does it in two and says why: MySQL has no
+`UPDATE … RETURNING` (MariaDB's `RETURNING` covers `INSERT`/`DELETE` only). That costs it one
+statement more than Postgres on `beginTurn` and on a suspend. 2.0 does not require stored
+procedures or `multipleStatements: true`, either of which would remove that round trip at a
+deployment cost (procedures to keep in sync with the engine version, and a connection flag that
+widens SQL-injection blast radius app-wide). SQLite's cost is commits, not network round trips, so
+grouping its statements into one transaction is the win there.
 
 ## Options evaluated and not taken (yet)
 
 | Idea | Verdict |
 | --- | --- |
 | `UNLOGGED` tables | Rejected. A Postgres crash truncates them, so a durability engine cannot use them. |
-| Binary/compact codec for payloads | Not a bottleneck. Payload parse/stringify is a small share of engine CPU in the profiles, and binary payloads would break the console, SQL debugging and the cross-language (Python) protocol. |
-| Removing replay entirely (snapshotted continuation state) | Rejected. A JavaScript closure cannot be serialised, so it would mean a new authoring model. Sticky continuations already avoid replay on the hot path, and the frontier rule removes most of the remaining reads. |
-| Stored procedures | Not needed. A data-modifying CTE gives one round trip without a deploy-time `CREATE FUNCTION` to keep in sync with the engine version. |
+| Binary/compact codec for payloads | Not taken. After the changes above, payload JSON parse/stringify does not appear among the top frames of the profiles, and a binary encoding would break the console, SQL debugging and the cross-language (Python) protocol for a gain that cannot be measured here. |
+| Removing replay entirely (snapshotted continuation state) | Rejected. A JavaScript closure cannot be serialised, so it would mean a new authoring model. Sticky continuations already skip replay on the hot path, and the frontier rule removes the per-primitive reads a replay still did. |
+| Stored procedures / `multipleStatements` | Not taken. On Postgres and SQLite a data-modifying CTE or a synchronous transaction gives one round trip with no deploy-time artefact. On MySQL they would save one round trip per turn start and suspend; see the per-dialect plan. |
 | Partitioned tables | Out of scope for per-step cost. They help retention (dropping a partition instead of `DELETE`) and could come later as an opt-in schema. |
-| `LISTEN/NOTIFY` wakeups | Wakeups between instances already arrive by push on the broker transports (BullMQ/queue). It only matters for the db transport. See the measurements in `results-2-0.md`. |
+| `LISTEN/NOTIFY` / Redis streams for wakeups | Not needed on the measured paths. Step results and run dispatches already arrive by push on BullMQ/queue, and in-process wakes are direct calls. Timer polls (`resumeDueTimers`) are bounded by `nextDueTimerAt`. It would help the db transport's poll latency only, which is a transport-level change, independent of 2.0. |
+| Group commit across runs | Deferred. Batching checkpoint writes of concurrent runs into one statement would trade a tick of latency for throughput under load. It is a store-internal change that needs no major. |
+| Fewer Redis commands per dispatched step | Deferred. About 95 Redis commands per step, most of them inside BullMQ's Lua scripts. A leaner results path (a stream instead of a results queue) would break the wire protocol and the BullMQ integration, which is a separate project. |
 
 ## Compatibility summary
 
-* **Store interface.** `beginTurn`, `settleTerminal` and `parkSuspended` are required.
-  `tryLockRunAndGet` and `listCheckpointsForReplay` are removed, and the optional
-  `releaseRunLockUnlessWakeRequested`/`countCheckpoints` fallbacks are no longer used on the turn
-  path. Third-party stores must implement the new methods. The in-memory store and the conformance
-  kit show the contract.
-* **Schema.** 2.0 requires the 2.0 schema meta version. The data migration is in
-  `migration-notes-2-0-raw.md`.
-* **Behaviour.** `trackStepStart` defaults to `{ afterMs: 1000 }`.
-* **Cluster.** 1.x and 2.0 engines must not run against the same store at the same time. The
-  cutover procedure is in the migration notes.
+* **Store interface.** `beginTurn` and `settleTurn` are required. The optional `tryLockRunAndGet` is
+  removed. Third-party stores must implement the new methods and pass the extended conformance kit.
+* **Schema.** No DDL change. 2.0 requires every column of the current schema (it no longer probes
+  for later-wave columns on the turn path). `migrateDurableTo2` (also shipped as a migration stub)
+  applies the additive repair, backfills `''`/`NULL` namespaces and removes orphaned attribute rows.
+* **Behaviour.** `trackStepStart` defaults to `{ afterMs: 1000 }`. A run's namespace is
+  authoritative. The lease is released by the terminal write itself.
+* **Wire / Redis.** Unchanged. A rolling upgrade with 1.7 and 2.0 engines side by side is supported
+  (see `migration-notes-2-0-raw.md`).
