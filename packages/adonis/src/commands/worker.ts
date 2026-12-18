@@ -272,8 +272,8 @@ export interface WorkerLoopOptions {
   maxIdleIntervalMs?: number;
 }
 
-/** Default {@link WorkerLoopOptions.maxIdleIntervalMs}: an idle worker ticks every 5 s at most. */
-export const DEFAULT_MAX_IDLE_INTERVAL_MS = 5_000;
+/** Default {@link WorkerLoopOptions.maxIdleIntervalMs} (2.0: was 5 s): with push wakeups an idle worker only polls as a safety net, every 30 s at most. */
+export const DEFAULT_MAX_IDLE_INTERVAL_MS = 30_000;
 
 const realSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {

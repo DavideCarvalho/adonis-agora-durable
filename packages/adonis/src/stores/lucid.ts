@@ -31,6 +31,7 @@ import type {
   StepSettlement,
   TurnSettle,
   TurnStart,
+  WakeBus,
   WorkflowRun,
 } from '../interfaces.js';
 import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES, turnStartKey } from '../interfaces.js';
@@ -91,6 +92,7 @@ import {
   LIFECYCLE_PENDING_INDEXED_TAG,
   LIFECYCLE_PENDING_PREDICATE,
 } from './lucid-schema.js';
+import { createPgWakeBus, type PgWakeBusOptions } from './lucid-wake-bus.js';
 
 /** A Lucid query client — either the connection client or a transaction client. */
 type Client = QueryClientContract | TransactionClientContract;
@@ -202,6 +204,21 @@ export class LucidStateStore implements StateStore {
     // Not on a transaction (an app's global one): see `LucidPgHotPath.for`.
     return LucidPgHotPath.for(this.client(), {
       preparedStatements: this.options.preparedStatements,
+    });
+  }
+
+  /**
+   * A {@link WakeBus} over this store's Postgres database (`LISTEN/NOTIFY`, one dedicated listening
+   * connection; see `lucid-wake-bus.ts`), or `undefined` on another dialect. The caller owns it and
+   * closes it on shutdown.
+   */
+  createWakeBus(
+    options: Omit<PgWakeBusOptions, 'connectionName' | 'schema'> = {},
+  ): WakeBus | undefined {
+    return createPgWakeBus(this.db, {
+      ...options,
+      connectionName: this.connectionName,
+      schema: this.schema,
     });
   }
 

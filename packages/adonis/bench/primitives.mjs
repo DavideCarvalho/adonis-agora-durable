@@ -16,14 +16,15 @@
  *   child    — 3 x `ctx.child` of an empty child workflow
  *
  * Env: BENCH_DIALECT (pg | mysql | sqlite, default pg), DURABLE_PG_URL, DURABLE_MYSQL_URL
- * (`mysql://user:pass@host:port`), BENCH_SQLITE (a file path; default a fresh file under /tmp, WAL),
+ * (`mysql://user:pass@host:port`), BENCH_SQLITE (a file path; default a fresh file under ~/.cache/durable-perf-b, WAL, removed on exit),
  * BENCH_POOL (10), BENCH_CONC (concurrent starters, 16), BENCH_ROOT (another checkout's
  * `packages/adonis`, built: A/B), BENCH_SQL_LOG=1 (statements by text), BENCH_JSON=1 (print only the
  * JSON line), BENCH_WAIT=1 (a starter waits for its run before starting the next). Statements are counted on the Knex client's `query` event, the same on every dialect
  * (transaction `BEGIN`/`COMMIT` included). Not part of the suite.
  */
-import { rmSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -62,6 +63,7 @@ const lucid = (connection) =>
     new Emitter(undefined),
   );
 
+let sqliteFile;
 /** A fresh, empty database of the dialect, and the Lucid `Database` over it. */
 async function freshDb() {
   if (DIALECT === 'pg') {
@@ -96,7 +98,10 @@ async function freshDb() {
     });
   }
   if (DIALECT === 'sqlite') {
-    const file = process.env.BENCH_SQLITE ?? `/tmp/durable-perf-b-${process.pid}.sqlite`;
+    const dir = `${homedir()}/.cache/durable-perf-b`;
+    mkdirSync(dir, { recursive: true });
+    const file = process.env.BENCH_SQLITE ?? `${dir}/prim-${process.pid}.sqlite`;
+    sqliteFile = file;
     for (const suffix of ['', '-wal', '-shm']) rmSync(`${file}${suffix}`, { force: true });
     const db = lucid({
       client: 'better-sqlite3',
@@ -265,4 +270,6 @@ const report = {
 console.log(quiet ? JSON.stringify(report) : `agora prim ${JSON.stringify(report)}`);
 await engine.drain?.(5000).catch(() => undefined);
 await db.manager.closeAll();
+if (sqliteFile)
+  for (const suffix of ['', '-wal', '-shm']) rmSync(`${sqliteFile}${suffix}`, { force: true });
 process.exit(0);

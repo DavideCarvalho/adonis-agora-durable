@@ -263,6 +263,14 @@ export interface BaseDurableConfig {
    * never does. The live `step.started` event fires either way.
    */
   trackStepStart?: boolean | { afterMs: number };
+  /**
+   * How an instance learns about work another instance created (2.0). `'push'` (default): over the
+   * control plane's `enqueued` message when one is configured, else — on a Postgres store — over
+   * `LISTEN/NOTIFY` (one extra, dedicated database connection per process). Timers a turn of this
+   * process parked on are woken in-process either way. `'poll'`: no LISTEN connection; other
+   * instances find the work on their next poll. Polling stays the correctness backstop in both.
+   */
+  wakeups?: 'push' | 'poll';
   /** Recovery lease duration in ms. Default 30s. */
   leaseMs?: number;
   /**

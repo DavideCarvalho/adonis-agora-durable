@@ -59,6 +59,7 @@ import {
   StoreRunGateway,
   type Transport,
   type TransportContext,
+  type WakeBus,
   WorkflowEngine,
   type WorkflowEngineDeps,
   type WorkflowMeta,
@@ -146,6 +147,8 @@ export default class DurableProvider {
   /** Set by `shutdown()`: a transport whose on-demand build finishes after it is closed at once. */
   #shuttingDown = false;
   #controlPlane: (ControlPlane & { close?: () => Promise<void> }) | null = null;
+  /** The push-wakeup channel's listening connection, closed on shutdown. */
+  #wakeBus: WakeBus | null = null;
   /** How this app answers the federated console, once it does (the doctor reads it). */
   #consoleAnswering: AppConsoleResolution | undefined;
   /** Opens the console channel prepared at boot (in `ready()`, or when a worker loop starts). */
@@ -350,6 +353,18 @@ export default class DurableProvider {
       // exiting. `durable:work` subscribes when its loop starts (`engine.startConsumers()`).
       if (oneOff && config.consumers !== 'always') controlPlane?.deferSubscriptions?.();
       const admission = await this.#resolveAdmission(config, ctx);
+      // Push wakeups (2.0, `wakeups: 'push'`, the default): without a control plane (whose `enqueued`
+      // message already does it), a Postgres store carries "there is work" between instances over
+      // LISTEN/NOTIFY. A one-off process only publishes. Hints only: the poll stays the backstop.
+      const wakeBus =
+        config.wakeups !== 'poll' && !controlPlane
+          ? (
+              store as StateStore & {
+                createWakeBus?: (o?: { listen?: boolean }) => WakeBus | undefined;
+              }
+            ).createWakeBus?.({ listen: !(oneOff && config.consumers !== 'always') })
+          : undefined;
+      this.#wakeBus = wakeBus ?? null;
 
       const deps: WorkflowEngineDeps = {
         store,
@@ -360,6 +375,7 @@ export default class DurableProvider {
           : { transport }),
         ...(onDemandTransports ? { onDemandTransports } : {}),
         ...(controlPlane ? { controlPlane } : {}),
+        ...(wakeBus ? { wakeBus } : {}),
         ...(config.leaseMs !== undefined ? { leaseMs: config.leaseMs } : {}),
         ...(config.instanceId ? { instanceId: config.instanceId } : {}),
         ...(namespace !== undefined ? { namespace } : {}),
@@ -1359,6 +1375,8 @@ export default class DurableProvider {
     // Tear down the control plane's subscriber connection (Redis pub/sub) on the way out.
     await this.#controlPlane?.close?.();
     this.#controlPlane = null;
+    await this.#wakeBus?.close().catch(() => undefined);
+    this.#wakeBus = null;
   }
 }
 
