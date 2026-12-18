@@ -334,6 +334,37 @@ describe('DurableProvider', () => {
     expect(store.statusesFor('a')).toEqual(['completed']);
   });
 
+  it('builds no wake bus by default (wakeups: poll), and one with wakeups: push', async () => {
+    class BusStore extends InMemoryStateStore {
+      asked: Array<{ listen?: boolean } | undefined> = [];
+      closed = 0;
+      createWakeBus(o?: { listen?: boolean }) {
+        this.asked.push(o);
+        return {
+          publish: async () => undefined,
+          subscribe: () => () => undefined,
+          close: async () => {
+            this.closed += 1;
+          },
+        };
+      }
+    }
+    const poll = new BusStore();
+    const a = fakeApp({ store: 'bus', stores: { bus: async () => poll } });
+    new DurableProvider(a.app).register();
+    expect((await a.resolve()).pushWakeups).toBe(false);
+    expect(poll.asked).toEqual([]);
+
+    const push = new BusStore();
+    const b = fakeApp({ store: 'bus', stores: { bus: async () => push }, wakeups: 'push' });
+    const provider = new DurableProvider(b.app);
+    provider.register();
+    expect((await b.resolve()).pushWakeups).toBe(true);
+    expect(push.asked).toEqual([{ listen: true }]);
+    await provider.shutdown();
+    expect(push.closed).toBe(1);
+  });
+
   it('keeps the `running` checkpoint write when trackStepStart is omitted (default on)', async () => {
     const store = new CheckpointSpyStore();
     const { app, resolve } = fakeApp({ store: 'spy', stores: { spy: async () => store } });

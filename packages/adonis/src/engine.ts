@@ -115,6 +115,7 @@ import type {
   Transport,
   UpdateResult,
   UpdateValidator,
+  WakeBus,
   WorkflowCommand,
   WorkflowCtx,
   WorkflowDecision,
@@ -834,6 +835,15 @@ export interface WorkflowEngineDeps {
    * Default 5 minutes.
    */
   timerWakeHorizonMs?: number | undefined;
+  /**
+   * A push channel for "there is work" between instances (see {@link WakeBus}; Postgres
+   * `LISTEN/NOTIFY` via `LucidStateStore.createWakeBus()`). Opt-in (the provider builds one with
+   * `wakeups: 'push'`). A start this instance will not run itself (a custom `runDispatcher`, e.g. a
+   * web pod that only enqueues) is published on it, and a message received wakes an idle worker loop
+   * at once. Hints only: the pending-run poll still finds every run. Not needed beside a control
+   * plane, whose `enqueued` message does the same. The caller owns and closes it.
+   */
+  wakeBus?: WakeBus | undefined;
   /** Epoch-ms clock; injectable for tests. Defaults to `Date.now`. */
   clock?: (() => number) | undefined;
   /**
@@ -1380,6 +1390,7 @@ export class WorkflowEngine {
   private readonly timerWakes = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly timerWakeHorizonMs: number;
   private readonly customClock: boolean;
+  private readonly wakeBus: WakeBus | undefined;
   /** Runs a caller just locked to execute now, so their turn has nothing to prove and no await to add. */
   private readonly lockedForTurn = new Set<string>();
   /** Runs this instance holds for a moment and will release, not to execute (see {@link handOffDue}). */
@@ -1608,6 +1619,10 @@ export class WorkflowEngine {
         ? Math.max(0, deps.timerWakeHorizonMs)
         : DEFAULT_TIMER_WAKE_HORIZON_MS;
     this.customClock = deps.clock !== undefined;
+    this.wakeBus = deps.wakeBus;
+    // A hint from another instance (or a reconnect, after which hints may have been lost): an idle
+    // worker loop looks for work now.
+    this.wakeBus?.subscribe(() => this.wakeIdle('work'));
     //
     // Tracked from the moment of dispatch (see {@link trackEffect}): the pickup leases and reads the
     // run before its execution enters `inflight`, so a bare `queueMicrotask` let `drain()` find both
@@ -2272,9 +2287,16 @@ export class WorkflowEngine {
    * `enqueued` nudge wakes the loop), and the store must say when its next timer is due
    * ({@link StateStore.nextDueTimerAt}, plus `listSchedules` with persisted schedules).
    */
+  /** Whether a {@link WakeBus} carries "there is work" to this instance (push wakeups opted in). */
+  get pushWakeups(): boolean {
+    return this.wakeBus !== undefined;
+  }
+
   get idleBackoffSupported(): boolean {
     return (
-      (this.runQueue !== undefined || this.controlPlane !== undefined) &&
+      (this.runQueue !== undefined ||
+        this.controlPlane !== undefined ||
+        this.wakeBus !== undefined) &&
       typeof this.store.nextDueTimerAt === 'function' &&
       (!this.persistedSchedulesEnabled || typeof this.store.listSchedules === 'function')
     );
@@ -4466,6 +4488,9 @@ export class WorkflowEngine {
             runTarget(run.namespace),
           )
           .catch(() => undefined);
+      } else if (this.wakeBus && !this.runQueue && !this.usesInProcessDispatch) {
+        // A start this instance does not run itself: tell the instances that do.
+        this.trackEffect(this.wakeBus.publish(runId).catch(() => undefined));
       }
     }
     return { runId, status: run.status };

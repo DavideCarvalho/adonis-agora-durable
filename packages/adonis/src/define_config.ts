@@ -263,6 +263,16 @@ export interface BaseDurableConfig {
    * survives a page reload.
    */
   trackStepStart?: boolean;
+  /**
+   * How an instance learns about work another instance created. `'poll'` (default, as before): other
+   * instances find it on their next poll (or through the control plane's `enqueued` message when one
+   * is configured). `'push'` (opt-in): without a control plane, a Postgres store carries "there is
+   * work" over `LISTEN/NOTIFY` on one extra, dedicated database connection per long-running process
+   * (it needs session-mode pooling or a direct connection: not PgBouncer in transaction mode); an
+   * idle worker then polls as a safety net every 30 s at most (`worker.maxIdleIntervalMs`). Timers a
+   * turn of this process parked on are woken in-process either way.
+   */
+  wakeups?: 'push' | 'poll';
   /** Recovery lease duration in ms. Default 30s. */
   leaseMs?: number;
   /**

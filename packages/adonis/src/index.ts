@@ -228,6 +228,7 @@ export {
   RUN_RETENTION_INDEX,
   RUN_RETENTION_INDEX_COLUMNS,
 } from './stores/lucid-schema.js';
+export { createPgWakeBus, type PgWakeBusOptions, wakeChannel } from './stores/lucid-wake-bus.js';
 export type {
   DurableTenancyOption,
   EngineTenancy,

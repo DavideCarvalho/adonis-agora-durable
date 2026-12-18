@@ -444,6 +444,26 @@ export interface BufferedSignalRow {
   payload: unknown;
 }
 
+/**
+ * A push channel between engine instances for "there is work": a run another process should pick up
+ * now instead of on its next poll. Every message is a HINT, never the source of truth: a lost message
+ * costs latency until the poll (the correctness backstop) finds the work, and a duplicate costs one
+ * idle tick, since every pickup is arbitrated by the run's lease. The bundled one runs over Postgres
+ * `LISTEN/NOTIFY` (`LucidStateStore.createWakeBus`); the Redis control plane's `enqueued` message
+ * plays the same role where a control plane is configured.
+ */
+export interface WakeBus {
+  /** Tell every subscribed instance (this one included) that `runId` has work. */
+  publish(runId: string): Promise<void>;
+  /**
+   * Be told of published work. `runId` is `undefined` after the channel (re)connected: messages
+   * published while it was down are lost, so the subscriber should look for work once.
+   */
+  subscribe(listener: (runId: string | undefined) => void): () => void;
+  /** Stop listening and release the channel's connection. */
+  close(): Promise<void>;
+}
+
 /** What {@link StateStore.suspendRunReleasingLease} did. */
 export interface SuspendRelease {
   /** Whether the status guard matched and `patch` was written. */

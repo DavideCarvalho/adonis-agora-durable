@@ -272,6 +272,13 @@ export interface WorkerLoopOptions {
   maxIdleIntervalMs?: number;
 }
 
+/**
+ * Default {@link WorkerLoopOptions.maxIdleIntervalMs} with push wakeups opted in (`wakeups: 'push'`,
+ * an engine with a wake bus): new work arrives as a push, so an idle worker polls as a safety net,
+ * every 30 s at most.
+ */
+export const PUSH_MAX_IDLE_INTERVAL_MS = 30_000;
+
 /** Default {@link WorkerLoopOptions.maxIdleIntervalMs}: an idle worker ticks every 5 s at most. */
 export const DEFAULT_MAX_IDLE_INTERVAL_MS = 5_000;
 
@@ -314,7 +321,10 @@ export async function runWorkerLoop(
     (t as { unref?: () => void }).unref?.();
   });
   // Idle backoff: `wait` grows while ticks find nothing, and a wake-up ends the current wait.
-  const maxIdle = options.maxIdleIntervalMs ?? DEFAULT_MAX_IDLE_INTERVAL_MS;
+  // With push wakeups opted in, the poll is only the safety net: it backs off further by default.
+  const maxIdle =
+    options.maxIdleIntervalMs ??
+    (engine.pushWakeups ? PUSH_MAX_IDLE_INTERVAL_MS : DEFAULT_MAX_IDLE_INTERVAL_MS);
   const backoff = maxIdle > options.intervalMs && engine.idleBackoffSupported;
   let wait = options.intervalMs;
   let activity = false;
