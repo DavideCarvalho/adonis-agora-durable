@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { DEFAULT_MAX_IDLE_INTERVAL_MS, runWorkerLoop } from '../../src/commands/worker.js';
+import {
+  DEFAULT_MAX_IDLE_INTERVAL_MS,
+  PUSH_MAX_IDLE_INTERVAL_MS,
+  runWorkerLoop,
+} from '../../src/commands/worker.js';
 import type { ControlMessage, ControlPlane } from '../../src/index.js';
 import { InMemoryStateStore, InMemoryTransport, WorkflowEngine } from '../../src/index.js';
 
@@ -102,6 +106,33 @@ describe('worker loop idle backoff', () => {
     const run = loop(engineWith(undefined));
     await run.untilWaits(4);
     expect(run.waits.slice(0, 4)).toEqual([1_000, 1_000, 1_000, 1_000]);
+  });
+
+  it('backs off to 30 s with a push wake bus and no explicit maxIdleIntervalMs (5 s without)', async () => {
+    const bus = {
+      publish: async () => undefined,
+      subscribe: () => () => undefined,
+      close: async () => undefined,
+    };
+    const push = new WorkflowEngine({
+      store: new InMemoryStateStore(),
+      transport: new InMemoryTransport(),
+      wakeBus: bus,
+    });
+    const run = loop(push);
+    await run.untilWaits(6);
+    expect(run.waits.slice(0, 6)).toEqual([2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    expect(PUSH_MAX_IDLE_INTERVAL_MS).toBe(30_000);
+    const explicit = loop(
+      new WorkflowEngine({
+        store: new InMemoryStateStore(),
+        transport: new InMemoryTransport(),
+        wakeBus: bus,
+      }),
+      { max: 5_000 },
+    );
+    await explicit.untilWaits(4);
+    expect(explicit.waits.slice(0, 4)).toEqual([2_000, 4_000, 5_000, 5_000]);
   });
 
   it('keeps the fixed tick when maxIdleIntervalMs is not above intervalMs', async () => {
