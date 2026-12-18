@@ -205,6 +205,12 @@ const pump = (async () => {
   }
 })();
 
+// Warm up (every build alike): one run, and time for the engine's first read of the fleet's
+// lifecycle subscriptions, so the measured runs do not settle against a cold engine (each run that
+// settles before that read pays the unresolved-lifecycle-marker path, a boot-time cost only).
+await engine.start('empty', {}, 'warmup');
+await engine.waitForRun('warmup');
+await new Promise((r) => setTimeout(r, 500));
 const ids = Array.from({ length: N }, (_, i) => `${scenario}-${i}`);
 global.gc?.();
 const heap0 = process.memoryUsage().heapUsed;
