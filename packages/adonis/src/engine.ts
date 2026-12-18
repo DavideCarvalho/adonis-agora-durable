@@ -5509,10 +5509,13 @@ export class WorkflowEngine {
   ): Promise<WorkflowRun | null> {
     const begin = this.store.beginTurn as NonNullable<StateStore['beginTurn']>;
     const nowMs = this.clock();
-    const start = this.startableWorkflows();
+    // A run with a sticky continuation here already ran a turn: it is not `pending`, so the turn
+    // asks for neither a start nor its history (on SQLite that keeps it one statement).
+    const fresh = this.sticky.peek(runId) === undefined;
+    const start = fresh ? this.startableWorkflows() : [];
     const turn = await begin.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs, {
       ...(start.length ? { startWorkflows: start } : {}),
-      history: this.sticky.peek(runId) === undefined,
+      history: fresh,
       ...(skipStatuses !== undefined ? { skipStatuses } : {}),
     });
     if (!turn) return null;

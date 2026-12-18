@@ -84,7 +84,7 @@ The members below are **optional**, and the engine works without every one of th
 
 Everything else is **required**, including `updateRunIf`.
 
-The Lucid driver implements every optional member in the table. `updateRunIf` is one conditional `UPDATE … WHERE id = ? AND status IN (…)`, `saveCheckpointIfPending` is one conditional `UPDATE … WHERE status = 'pending'`, never a read followed by a write, `hasCheckpoints` is one `SELECT seq … ORDER BY seq DESC LIMIT 1` over the run's seq range, and `countCheckpoints` and `countRuns` are single `COUNT(*)` queries.
+The Lucid driver implements every optional member in the table. `updateRunIf` is one conditional `UPDATE … WHERE id = ? AND status IN (…)`, `saveCheckpointIfPending` is one conditional `UPDATE … WHERE status = 'pending'`, never a read followed by a write, `hasCheckpoints` is one `SELECT seq … ORDER BY seq DESC LIMIT 1` over the run's seq range, and `countCheckpoints` and `countRuns` are single `COUNT(*)` queries. `beginTurn` is one statement on Postgres and two on MySQL; on SQLite it stays separate statements under the lease, which measured cheaper in process than one transaction doing the same. A terminal `settleTurn` (write, release and waiter probe) is one statement on Postgres and SQLite and two on MySQL (no `RETURNING`).
 
 Two things a store must not try to do in SQL: decide whether a child failed, or count the children a folded checkpoint stands for. Both live in the payload (`{ ok: false }`, `output.values`), which a [`CodecStateStore`](#encrypting-payloads-at-rest) may have encrypted. The engine loads those rows through `queryCheckpoints` and reads them after decoding.
 

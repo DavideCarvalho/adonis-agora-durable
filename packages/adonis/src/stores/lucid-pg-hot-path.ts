@@ -148,37 +148,6 @@ export class LucidPgHotPath {
     }
   }
 
-  /**
-   * SQLite only: run `fn`'s statements in one `BEGIN IMMEDIATE` transaction, synchronously on the one
-   * connection (one commit). `exec` resolves a reader's rows, or a writer's changed-row count.
-   */
-  async sqliteTransaction<T>(
-    fn: (exec: (sql: string, values: unknown[]) => Record<string, unknown>[] | number) => T,
-  ): Promise<T> {
-    if (this.dialect !== 'sqlite') throw new Error('sqliteTransaction is SQLite-only');
-    const connection = (await this.knex.client.acquireConnection()) as SqliteConnection;
-    try {
-      const exec = (sql: string, values: unknown[]): Record<string, unknown>[] | number => {
-        const expanded = expandArrays(sql, values);
-        const params = expanded.values.map(sqliteValue);
-        this.knex.emit?.('query', { method: 'raw', sql: expanded.sql, bindings: params });
-        const statement = this.sqliteStatement(connection, expanded.sql);
-        return statement.reader ? statement.all(params) : statement.run(params).changes;
-      };
-      exec('begin immediate', []);
-      try {
-        const out = fn(exec);
-        exec('commit', []);
-        return out;
-      } catch (error) {
-        exec('rollback', []);
-        throw error;
-      }
-    } finally {
-      await this.knex.client.releaseConnection(connection);
-    }
-  }
-
   /** `sql` prepared on `connection`, from its cache (LRU) or freshly. */
   private sqliteStatement(connection: SqliteConnection, sql: string): SqliteStatement {
     let cache = sqliteStatements.get(connection);

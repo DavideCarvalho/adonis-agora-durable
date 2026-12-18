@@ -1412,6 +1412,16 @@ export class LucidStateStore implements StateStore {
     const scope =
       this.scopeNamespace === undefined ? undefined : namespaceFilterValues(this.scopeNamespace);
     const hot = this.hot();
+    if (
+      (hot?.dialect !== 'postgres' && hot?.dialect !== 'mysql') ||
+      (start.length === 0 && !withHistory)
+    ) {
+      // Separate statements, the lease first, so everything read after it is read under it. On
+      // SQLite they beat one BEGIN IMMEDIATE transaction doing the same (measured: in process, the
+      // transaction costs more than the calls it saves), and a turn resuming a run it has a
+      // continuation for (nothing to start or read) is the lease's compare-and-set alone anywhere.
+      return this.beginTurnComposed(runId, owner, leaseUntilMs, nowMs, start, skip, withHistory);
+    }
     if (hot?.dialect === 'postgres') {
       // One statement: the lease's compare-and-set, the start, and the history read. The history
       // subqueries see the statement's snapshot, taken before the lease; a write committed after it
@@ -1438,43 +1448,6 @@ export class LucidStateStore implements StateStore {
       const list = (typeof raw === 'string' ? JSON.parse(raw) : (raw ?? [])) as CheckpointRow[];
       const frontier = row.frontier == null ? -1 : Number(row.frontier);
       return turnStartOf(row, row.prev_status, list.map(rowToCheckpoint), frontier);
-    }
-    if (hot?.dialect === 'sqlite') {
-      // One BEGIN IMMEDIATE transaction, run synchronously on the one connection (one commit).
-      const cols = (await this.hotReads(hot)).runCols;
-      const runs = quotedTable(this.schema, DURABLE_TABLES.runs);
-      const checkpoints = quotedTable(this.schema, DURABLE_TABLES.checkpoints);
-      const waiters = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
-      const list = (xs: unknown[]) => xs.map(() => '?').join(', ');
-      const starts = start.length
-        ? `"status" = 'pending' and ("workflow" || char(31) || "workflow_version") in (${list(start)})`
-        : '0';
-      const update = `update ${runs} set "locked_by" = ?, "locked_until" = ?, "updated_at" = case when ${starts} then ? else "updated_at" end, "status" = case when ${starts} then 'running' else "status" end where "id" = ? and ("locked_until" is null or "locked_until" <= ?)${skip.length ? ` and "status" not in (${list(skip)})` : ''}${scope !== undefined ? ` and "namespace" in (${list(scope)})` : ''} returning ${cols}`;
-      const historySql = `select ${CHECKPOINT_LIST}, case when "status" = 'completed' then null else "input" end as "input" from ${checkpoints} where "run_id" = ? order by "seq" asc`;
-      const waiterSql = `select max("seq") as "seq" from ${waiters} where "run_id" = ?`;
-      return hot.sqliteTransaction((exec) => {
-        const before = exec(`select "status" from ${runs} where "id" = ?`, [runId]) as Record<
-          string,
-          unknown
-        >[];
-        const rows = exec(update, [
-          owner,
-          leaseUntilMs,
-          ...start,
-          nowMs,
-          ...start,
-          runId,
-          nowMs,
-          ...skip,
-          ...(scope ?? []),
-        ]) as Record<string, unknown>[];
-        const row = rows[0];
-        if (!row) return null;
-        if (!withHistory) return turnStartOf(row, before[0]?.status, undefined, undefined);
-        const cps = (exec(historySql, [runId]) as unknown as CheckpointRow[]).map(rowToCheckpoint);
-        const waiter = (exec(waiterSql, [runId]) as Record<string, unknown>[])[0]?.seq;
-        return turnStartOf(row, before[0]?.status, cps, frontierOf(cps, waiter));
-      });
     }
     if (hot?.dialect === 'mysql') {
       // No RETURNING: the lease's compare-and-set and the start as one UPDATE — whether it starts the
@@ -1516,11 +1489,23 @@ export class LucidStateStore implements StateStore {
       const history = await this.listCheckpointsForReplay(runId);
       return { run, started, history, frontier: frontierOf(history, row.waiter_seq) };
     }
-    // Other drivers (and a transaction): the same steps as separate statements, the lease first, so
-    // everything read after it is read under it.
-    if (!(await this.tryLockRun(runId, owner, leaseUntilMs, nowMs))) return null;
-    const run = await this.getRun(runId);
-    if (!run || skip.includes(run.status)) {
+    return this.beginTurnComposed(runId, owner, leaseUntilMs, nowMs, start, skip, withHistory);
+  }
+
+  /** {@link beginTurn} as separate statements: the lease (and the read of the row it locked) first. */
+  private async beginTurnComposed(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    start: string[],
+    skip: RunStatus[],
+    withHistory: boolean,
+  ): Promise<TurnStart | null> {
+    const run = await this.tryLockRunAndGet(runId, owner, leaseUntilMs, nowMs);
+    if (!run) return null;
+    if (skip.includes(run.status)) {
+      // Finished meanwhile (rare): the lease goes straight back.
       await this.releaseRunLock(runId, owner);
       return null;
     }
@@ -1542,12 +1527,22 @@ export class LucidStateStore implements StateStore {
     }
     if (!withHistory) return { run, started };
     const history = await this.listCheckpointsForReplay(runId);
-    const waiter = (await this.client()
-      .from(this.t.signalWaiters)
-      .where('run_id', runId)
-      .max('seq as seq')
-      .first()) as { seq: number | string | null } | null;
-    return { run, started, history, frontier: frontierOf(history, waiter?.seq) };
+    const hot = this.hot();
+    const waiterSeq = hot
+      ? (
+          await hot.rows(
+            `select max("seq") as "seq" from ${quotedTable(this.schema, DURABLE_TABLES.signalWaiters)} where "run_id" = ?`,
+            [runId],
+          )
+        )[0]?.seq
+      : (
+          (await this.client()
+            .from(this.t.signalWaiters)
+            .where('run_id', runId)
+            .max('seq as seq')
+            .first()) as { seq: number | string | null } | null
+        )?.seq;
+    return { run, started, history, frontier: frontierOf(history, waiterSeq) };
   }
 
   async tryLockRunAndGet(
