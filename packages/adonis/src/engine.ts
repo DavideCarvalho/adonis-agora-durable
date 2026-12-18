@@ -666,6 +666,8 @@ const PARENT_NOTIFY_BACKOFF_MS = 250;
 
 /** What a lifecycle publish's run lease owner carries: `<instanceId>#lifecycle#<uuid>`. */
 const LIFECYCLE_LEASE_MARK = '#lifecycle#';
+/** Default of {@link WorkflowEngineDeps.timerWakeHorizonMs}: timers due within 5 minutes. */
+export const DEFAULT_TIMER_WAKE_HORIZON_MS = 5 * 60_000;
 /** Bound of `WorkflowEngine.unresolvedSettles` (entries of writes that did not apply never leave). */
 const UNRESOLVED_SETTLES_MAX = 10_000;
 
@@ -823,6 +825,15 @@ export interface WorkflowEngineDeps {
    * that can also broadcast may be passed here as well.
    */
   controlPlane?: ControlPlane | undefined;
+  /**
+   * A turn that suspends on a timer due within this many ms (a `ctx.sleep`, a deadline) arms an
+   * in-process wake for it on this instance, so the run resumes when the timer is due instead of on
+   * the next timer poll (through the run queue when the engine has one). A hint: the lease
+   * arbitrates, and the poll still resumes the run (on any instance) if this process goes away. Not
+   * armed under a custom `clock`; `drain()` and the run's terminal write disarm it. `0` turns it off.
+   * Default 5 minutes.
+   */
+  timerWakeHorizonMs?: number | undefined;
   /** Epoch-ms clock; injectable for tests. Defaults to `Date.now`. */
   clock?: (() => number) | undefined;
   /**
@@ -1365,6 +1376,10 @@ export class WorkflowEngine {
    * own release as a takeover: a late `false` renew would otherwise fence whoever applies the decision.
    */
   private readonly executionLeases = new Map<string, { handedOff: boolean }>();
+  /** In-process wakes armed for runs suspended on a timer (see {@link armTimerWake}). */
+  private readonly timerWakes = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly timerWakeHorizonMs: number;
+  private readonly customClock: boolean;
   /** Runs a caller just locked to execute now, so their turn has nothing to prove and no await to add. */
   private readonly lockedForTurn = new Set<string>();
   /** Runs this instance holds for a moment and will release, not to execute (see {@link handOffDue}). */
@@ -1588,6 +1603,11 @@ export class WorkflowEngine {
     // inside `execute` and surfaced as the run's `failed` state. What reaches here is the store or
     // the registry refusing the pickup — a lost connection, a missing table, an unregistered version.
     this.usesInProcessDispatch = deps.runDispatcher === undefined;
+    this.timerWakeHorizonMs =
+      deps.timerWakeHorizonMs !== undefined && Number.isFinite(deps.timerWakeHorizonMs)
+        ? Math.max(0, deps.timerWakeHorizonMs)
+        : DEFAULT_TIMER_WAKE_HORIZON_MS;
+    this.customClock = deps.clock !== undefined;
     //
     // Tracked from the moment of dispatch (see {@link trackEffect}): the pickup leases and reads the
     // run before its execution enters `inflight`, so a bare `queueMicrotask` let `drain()` find both
@@ -5624,6 +5644,8 @@ export class WorkflowEngine {
     this.childStarts.clear();
     for (const timer of this.leaseRetries.values()) clearTimeout(timer);
     this.leaseRetries.clear();
+    for (const timer of this.timerWakes.values()) clearTimeout(timer);
+    this.timerWakes.clear();
     // Runs buffered for the run queue go out now rather than on the next macrotask.
     this.flushRuns();
     if (this.inflight.size === 0 && this.postSettle.size === 0) return;
@@ -8175,6 +8197,8 @@ export class WorkflowEngine {
     // settle-eligible status while it executes.
     if (this.leaseLostRuns.has(run.id)) return this.echoCurrentStatus(run.id);
     const updatedAt = new Date();
+    // A finished run takes no timer wake.
+    if (outcome.kind !== 'suspended') this.disarmTimerWake(run.id);
     if (outcome.kind === 'completed') {
       // This outcome was computed by a turn that started from a possibly-stale run snapshot. If the
       // run reached `cancelled`/`completed`/`dead` WHILE that turn was still executing (e.g. an
@@ -8279,6 +8303,8 @@ export class WorkflowEngine {
       const lease = this.executionLeases.get(run.id);
       if (lease && combined.released) lease.handedOff = true;
     }
+    // A timer this turn parked on: resume when it is due, here, rather than on the next timer poll.
+    if (outcome.wakeAt != null) this.armTimerWake(run.id, outcome.wakeAt);
     run.updatedAt = stamp;
     if (this.turnContinuations.has(run.id)) this.suspendStamps.set(run.id, stamp.getTime());
     this.emit({
@@ -8331,6 +8357,52 @@ export class WorkflowEngine {
    * set is bounded.
    */
   private readonly unresolvedSettles = new Set<string>();
+
+  /**
+   * Arm this instance's wake for `runId`, suspended on a timer due at `wakeAt` (replacing any wake it
+   * had): when it fires, the run is resumed like any wake (through the run queue when there is one)
+   * — the lease arbitrates, and a turn that finds its timer not yet due (or the run moved on) parks
+   * again. Only within {@link WorkflowEngineDeps.timerWakeHorizonMs}; later timers are the poll's.
+   */
+  private armTimerWake(runId: string, wakeAt: number): void {
+    // Only on the real clock: a real-time delay means nothing against a custom (test) clock, whose
+    // timers stay the poll's.
+    if (this.draining || this.timerWakeHorizonMs === 0 || this.customClock) return;
+    const delay = wakeAt - this.clock();
+    if (delay > this.timerWakeHorizonMs) return;
+    this.disarmTimerWake(runId);
+    const timer = setTimeout(
+      () => {
+        this.timerWakes.delete(runId);
+        if (this.draining) return;
+        if (this.runQueue) {
+          this.trackEffect(
+            Promise.resolve(this.dispatchRun(runId, 'wake', { lookup: true })).catch(
+              () => undefined,
+            ),
+          );
+          return;
+        }
+        this.trackEffect(
+          this.resumeImplicit(runId).then(
+            () => undefined,
+            () => undefined,
+          ),
+        );
+      },
+      // A millisecond past due, so the turn's own clock reads the timer as due.
+      Math.max(0, delay) + 1,
+    );
+    (timer as { unref?: () => void }).unref?.();
+    this.timerWakes.set(runId, timer);
+  }
+
+  private disarmTimerWake(runId: string): void {
+    const timer = this.timerWakes.get(runId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.timerWakes.delete(runId);
+  }
 
   /**
    * Re-read a run's CURRENT persisted state and report it as a `RunResult` — called when an
