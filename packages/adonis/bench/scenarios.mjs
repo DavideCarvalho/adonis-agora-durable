@@ -1,7 +1,8 @@
 /**
- * Primitive scenarios, no broker: one engine process on a real Postgres (Lucid store), runs driven by
+ * Primitive scenarios, no broker: one engine process on a real database (Lucid store), runs driven by
  * the default in-process dispatcher. Each scenario starts BENCH_WF runs and reports wf/s, SQL
- * statements per workflow and engine CPU per workflow (deterministic enough to compare builds).
+ * statements per workflow, engine CPU per workflow, per-workflow latency percentiles, the event-loop
+ * delay p99 and the peak heap.
  *
  *   pnpm exec tsc -p tsconfig.build.json
  *   node bench/scenarios.mjs [scenario=all|signal|sleep|child|fan]
@@ -11,50 +12,32 @@
  *   child   each run awaits two child runs in turn
  *   fan     each run fans out to ten child runs with ctx.all
  *
- * Env: DURABLE_PG_URL, BENCH_WF (200), BENCH_POOL (10), BENCH_ROOT (another checkout's
- * `packages/adonis`, built: an A/B), BENCH_SQL_LOG=1 (statements by text, most frequent first).
- * Not part of the suite.
+ * Env: BENCH_DB (postgres | mysql | sqlite, see `_db.mjs`), DURABLE_PG_URL, DURABLE_MYSQL_URL,
+ * BENCH_WF (200), BENCH_POOL (10), BENCH_ROOT (another checkout's `packages/adonis`, built: an A/B),
+ * BENCH_SQL_LOG=1 (statements by text, most frequent first). Not part of the suite.
  */
-import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { countStatements, DIALECT, openDb, resetDb } from './_db.mjs';
+import { latencies, processMeter } from './_metrics.mjs';
 
 const root = pathToFileURL(
   `${process.env.BENCH_ROOT ? resolve(process.env.BENCH_ROOT) : fileURLToPath(new URL('..', import.meta.url))}/`,
 );
-const pg = createRequire(new URL('package.json', root))('pg');
 const dist = (path) => import(new URL(`dist/src/${path}`, root).href);
 const { WorkflowEngine } = await dist('engine.js');
 const { createDurableTables } = await dist('stores/lucid-schema.js');
 const { LucidStateStore } = await dist('stores/lucid.js');
-const { makePostgresDb } = await dist('transports/db-helpers.js');
 
-const PG_URL = process.env.DURABLE_PG_URL ?? 'postgres://postgres:pg@127.0.0.1:55871/durable';
 const WF = Number(process.env.BENCH_WF ?? 200);
 const POOL = Number(process.env.BENCH_POOL ?? 10);
-const SCHEMA = 'agorascenarios';
-
-let statements = 0;
-const sqlLog = process.env.BENCH_SQL_LOG === '1' ? new Map() : undefined;
-const origQuery = pg.Client.prototype.query;
-pg.Client.prototype.query = function (...args) {
-  statements += 1;
-  if (sqlLog) {
-    const q = args[0];
-    const text = (typeof q === 'string' ? q : (q?.text ?? '?')).slice(0, 200);
-    sqlLog.set(text, (sqlLog.get(text) ?? 0) + 1);
-  }
-  return origQuery.apply(this, args);
-};
+const NAME = 'agorascenarios';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function fresh() {
-  const admin = new pg.Client({ connectionString: PG_URL });
-  await admin.connect();
-  await origQuery.call(admin, `DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE; CREATE SCHEMA ${SCHEMA};`);
-  await admin.end();
-  const db = makePostgresDb(PG_URL, SCHEMA, POOL);
+  await resetDb(NAME);
+  const db = await openDb(NAME, POOL);
   await createDurableTables(db);
   const store = new LucidStateStore(db);
   const engine = new WorkflowEngine({ store, reconcileMs: 60_000 });
@@ -77,18 +60,19 @@ async function fresh() {
   return { db, store, engine };
 }
 
-async function waitAll(db, workflow, n, tick, counted) {
+async function waitAll(db, workflow, n, tick) {
   const deadline = Date.now() + 10 * 60_000;
   for (;;) {
-    const { rows } = await counted(() =>
-      db.rawQuery(
-        `select count(*) filter (where status = 'completed')::int as n, count(*) filter (where status in ('failed','dead','cancelled'))::int as bad from durable_workflow_runs where workflow = ?`,
-        [workflow],
-      ),
-    );
-    if (rows[0].bad > 0) throw new Error(`${rows[0].bad} ${workflow} runs failed`);
-    if (rows[0].n >= n) return;
-    if (Date.now() > deadline) throw new Error(`timed out at ${rows[0].n}/${n}`);
+    const [row] = await db
+      .from('durable_workflow_runs')
+      .where('workflow', workflow)
+      .select(
+        db.raw(`sum(case when status = 'completed' then 1 else 0 end) as n`),
+        db.raw(`sum(case when status in ('failed','dead','cancelled') then 1 else 0 end) as bad`),
+      );
+    if (Number(row.bad) > 0) throw new Error(`${row.bad} ${workflow} runs failed`);
+    if (Number(row.n) >= n) return;
+    if (Date.now() > deadline) throw new Error(`timed out at ${row.n}/${n}`);
     if (tick) await tick();
     await sleep(5);
   }
@@ -96,19 +80,13 @@ async function waitAll(db, workflow, n, tick, counted) {
 
 async function scenario(name) {
   const { db, engine } = await fresh();
+  const sql = countStatements(db);
   const ids = Array.from({ length: WF }, (_, i) => `${name}-${i}`);
-  statements = 0;
-  sqlLog?.clear();
-  const c0 = process.cpuUsage();
+  sql.clear();
+  const meter = processMeter();
   const t0 = performance.now();
-  // Statements the bench itself sends to poll for completion are not the engine's: counted apart.
-  let pollStatements = 0;
-  const counted = async (fn) => {
-    const before = statements;
-    const out = await fn();
-    pollStatements += statements - before;
-    return out;
-  };
+  // The bench polls for completion on a connection of its own, which is not counted.
+  const poller = await openDb(NAME, 1);
   let next = 0;
   await Promise.all(
     Array.from({ length: 16 }, async () => {
@@ -127,21 +105,23 @@ async function scenario(name) {
           await engine.resumeDueTimers();
         }
       : undefined;
-  await waitAll(db, name, WF, tick, counted);
+  await waitAll(poller, name, WF, tick);
   await engine.drain(10_000).catch(() => undefined);
   const ms = performance.now() - t0;
-  const u = process.cpuUsage(c0);
+  const measured = meter.stop();
+  const engineStatements = sql.count();
+  const { workflowMs } = await latencies(poller, [name]);
+  await poller.manager.closeAll();
   const out = {
     wfPerSec: Number(((WF * 1000) / ms).toFixed(1)),
-    sqlPerWf: Number(((statements - pollStatements) / WF).toFixed(2)),
-    cpuMsPerWf: Number(((u.user + u.system) / 1000 / WF).toFixed(2)),
+    sqlPerWf: Number((engineStatements / WF).toFixed(2)),
+    cpuMsPerWf: Number((measured.cpuMs / WF).toFixed(2)),
+    workflowMs,
+    loopP99Ms: measured.loopP99Ms,
+    heapPeakMb: measured.heapPeakMb,
   };
-  console.log(`agora scenario ${name}`, JSON.stringify(out));
-  if (sqlLog) {
-    for (const [text, n] of [...sqlLog].sort((a, b) => b[1] - a[1]).slice(0, 30)) {
-      console.log(String(n).padStart(6), text);
-    }
-  }
+  console.log(`agora scenario ${DIALECT} ${name}`, JSON.stringify(out));
+  for (const [text, n] of sql.top(30)) console.log(String(n).padStart(6), text);
   await db.manager.closeAll();
 }
 

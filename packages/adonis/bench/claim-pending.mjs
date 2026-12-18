@@ -44,38 +44,37 @@ function engineOn(db) {
   return engine;
 }
 
-/** Runs not completed yet; the statement it costs is the bench's, not the engine's. */
-async function remaining(db, sql) {
-  const before = sql.count();
+/** Runs not completed yet, read on the bench's own (uncounted) connection. */
+async function remaining(db) {
   const [row] = await db
     .from('durable_workflow_runs')
     .whereNot('status', 'completed')
     .count('* as n');
-  return { n: Number(row.n), own: sql.count() - before };
+  return Number(row.n);
 }
 
 if (process.argv[2] === '--poller') {
   const db = await openDb(NAME, POOL);
+  const poll = await openDb(NAME, 1);
   const engine = engineOn(db);
   const sql = countStatements(db);
   process.send?.('ready');
   process.on('message', async (m) => {
     if (m !== 'go') return;
     sql.clear();
-    let own = 0;
     const c0 = process.cpuUsage();
     for (;;) {
       const ran = await engine.runPending();
       if (ran.length === 0) {
-        const left = await remaining(db, sql);
-        own += left.own;
-        if (left.n === 0) break;
+        if ((await remaining(poll)) === 0) break;
         await new Promise((r) => setTimeout(r, 10));
       }
     }
+    await engine.drain(5000).catch(() => undefined);
     const u = process.cpuUsage(c0);
     for (const [text, n] of sql.top()) console.log(String(n).padStart(6), text);
-    process.send?.({ statements: sql.count() - own, cpuMs: (u.user + u.system) / 1000 });
+    process.send?.({ statements: sql.count(), cpuMs: (u.user + u.system) / 1000 });
+    await poll.manager.closeAll();
     await db.manager.closeAll();
     process.exit(0);
   });
