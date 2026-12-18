@@ -6289,15 +6289,19 @@ export class WorkflowEngine {
         ? undefined
         : this.store.tryLockRunAndGet;
     let loaded: WorkflowRun | null = null;
-    const acquired = lockAndGet
-      ? (loaded = await lockAndGet.call(
-          this.store,
-          runId,
-          this.instanceId,
-          nowMs + this.leaseMs,
-          nowMs,
-        )) !== null
-      : await this.store.tryLockRun(runId, this.instanceId, nowMs + this.leaseMs, nowMs);
+    let acquired: boolean;
+    if (lockAndGet) {
+      loaded = await lockAndGet.call(
+        this.store,
+        runId,
+        this.instanceId,
+        nowMs + this.leaseMs,
+        nowMs,
+      );
+      acquired = loaded !== null;
+    } else {
+      acquired = await this.store.tryLockRun(runId, this.instanceId, nowMs + this.leaseMs, nowMs);
+    }
     if (!acquired) {
       // A wake (not a start) that lost the lease race may postdate the holder's snapshot.
       if (recheck) this.trackEffect(this.requestWake(runId, undefined));
