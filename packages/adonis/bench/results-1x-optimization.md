@@ -175,8 +175,11 @@ column for it, and adding one is a migration), so its workers still beat at pick
   row level. The `lazyPickupBeat` task field is already known to 1.7 workers; an older worker ignores
   it and beats at pickup, as before.
 - **New config knobs** (all optional, defaults unchanged; from the 2.0 backport): `wakeups: 'push' |
-  'poll'` (default `'poll'`), `trackStepStart: { afterMs }` (default still `true`), and the engine dep
-  `timerWakeHorizonMs` (default 5 min, `0` turns the in-process timer wakes off).
+  'poll'` (default `'poll'`), `trackStepStart: { afterMs }` (default still `true`), and
+  `timerWakeHorizonMs` (default 5 min, `0` turns the in-process timer wakes off; also an engine dep).
+  `durable:work --max-idle-interval` no longer has a flag default, so the loop picks 5 s, or 30 s
+  with `wakeups: 'push'` (an explicit value still wins). User-facing docs: `docs/performance.mdx`
+  and the pages it links.
 - **New optional `StateStore` methods** (additive): `settleTurn` and `beginTurn` (on the 1.x
   optimization branch alone these were `suspendRunReleasingLease` and `settleRunReleasingLease`, which
   the backport folds into `settleTurn`; neither was released). A custom store without them keeps

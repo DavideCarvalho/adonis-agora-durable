@@ -190,6 +190,8 @@ export default defineConfig({
 
 `drain(timeoutMs)` stops recovery, timer and pending pickups, then waits for every in-flight execution — including continue-as-new links and deferred children — to settle. It does not cancel anything: if the timeout wins, it releases the leases this process still holds, so the next process's `recoverIncomplete()` replays those runs from their last checkpoint immediately instead of after `leaseMs`. Size the timeout above your typical in-flight turn, and below the orchestrator's grace period (Kubernetes' `terminationGracePeriodSeconds`, 30s by default). A `topology: 'tenant'` pod binds no engine and has nothing to drain.
 
+From the next 1.x minor, `drain()` also disarms this process's [in-process timer wakes](/docs/durable/concepts/sleep-and-signals#in-process-timer-wakes) (the timer poll on other instances takes those runs). It also waits for two writes it used to leave behind. One is the durable wake request a draining process stamps when it refuses a wake: without it, a wake refused just before the process exits would be lost until `reconcileMs`. The other is a lifecycle event this process is publishing. A drain can therefore take slightly longer than before (a write or two per affected run), always within the same `drainTimeoutMs` budget.
+
 ## 6. Replay-safe deploys
 
 Replay is positional, and a deploy is exactly when in-flight runs meet new code. Three layers catch a breaking change at different points:
@@ -250,6 +252,10 @@ export default defineConfig({
 ```
 
 `durable:work` re-enables consumption for itself, so you can ship one config to both. The default `'auto'` already keeps `node ace` console/REPL processes from consuming. The `queue`, `db` and `bullmq` transports all honour this gate; the in-process transports have no broker to compete for. See [Delivery under multiple instances](/docs/durable/reliability/multi-instance) and [`consumers`](/docs/durable/transports/queue#consumers--why-a-node-ace-script-does-not-drain-the-queue).
+
+### Web pods that only enqueue: pickup latency
+
+A web pod with `drive: false` (or a custom `runDispatcher`) leaves the runs it starts for the worker fleet. Without a control plane or a run queue, a worker finds them only on its next poll: within a second while busy, up to `--max-idle-interval` (5 s) while idle. On Postgres, [`wakeups: 'push'`](/docs/durable/stores/lucid#push-wakeups-postgres-listennotify) carries those starts over `LISTEN/NOTIFY` instead, for one extra connection per process. Measured cross-process pickup went from about 860 ms to 11 ms. With push on, idle workers poll at most every 30 s, since they no longer need the poll to find new runs. A control plane (`controlPlanes.redis`) does the same job on any dialect, and with one configured `wakeups: 'push'` is not built.
 
 ## 10. Isolate environments and pools
 
@@ -344,3 +350,7 @@ Both depend on the worker loop running somewhere, like timers and retention.
 - **Telescope.** Register `durableTelescopeExtension()` under Telescope's `extensions` for a Workflows dashboard (golden signals, current-state gauges, recent failures, the worker fleet) next to your requests and jobs. With `@adonis-agora/diagnostics` installed the provider bridges engine events onto the diagnostics bus automatically. See [Telescope](/docs/durable/observability/telescope) and [lifecycle events](/docs/durable/observability/events-and-interceptors).
 
 When something does go wrong, start from the symptom: [Troubleshooting](/docs/durable/troubleshooting) and [Failure modes & recovery](/docs/durable/reliability/failure-modes).
+
+## 15. Performance
+
+The engine's CPU, statement count and wake latency per dialect, measured from 1.7.0 to the next 1.x minor, are on [Performance](/docs/durable/performance), with the knobs that trade one against another (`wakeups`, `timerWakeHorizonMs`, `trackStepStart`, `preparedStatements`).

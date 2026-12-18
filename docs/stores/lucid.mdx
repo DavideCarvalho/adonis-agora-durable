@@ -103,7 +103,7 @@ The migration creates seven tables (default names, from the `DURABLE_TABLES` con
 | `durable_buffered_events` | [named events](/docs/durable/concepts/sleep-and-signals#reliable-buffered-events) published before any run was waiting, keyed by `name` and indexed `(name, published_at)` for the oldest-first redelivery scan |
 | `durable_schedules` | persisted [schedules](/docs/durable/authoring/persisted-schedules) (`engine.schedules`): `workflow`, `namespace`, `paused`, `next_fire_at`, tags, the engine-owned `spec` / `state` documents, and `created_at` / `updated_at` |
 
-The runs table is indexed on `status` and on `(status, wake_at)` so the worker's `listPendingRuns` and `listDueTimers` scans stay fast, on `(namespace, status, created_at)` for the namespaced poll and recovery queries, on `created_at` for the dashboard's default newest-first listing, and on `(status, updated_at, workflow)` (`durable_runs_retention_idx`) so the retention sweep finds the runs a policy expired instead of reading the whole table ([what it buys](#retention-index)); on Postgres, the partial index `durable_runs_lifecycle_pending_idx` holds only the settled runs that still owe a [lifecycle event](/docs/durable/authoring/lifecycle-events), which the worker lists every 10 s; checkpoints are keyed `(run_id, seq)` with a `(run_id, name)` index for targeted reads and a `(run_id, parallel_group, seq)` index (`durable_step_checkpoints_group_idx`) for the run detail's per-fan reads; signal waiters are indexed on `run_id` (`durable_signal_waiters_run_idx`), which the [`ctx.all`](/docs/durable/authoring/child-workflows) join barrier's per-child lookup and the run-scoped waiter reads use; buffered signals are indexed on `token`; schedules on `(paused, next_fire_at)` for the tick's due scan; and the attributes table is indexed per `(key, value)` so [search-attribute](/docs/durable/concepts/workflows-and-steps#tags) filters push down to SQL.
+The runs table is indexed on `status` and on `(status, wake_at)` so the worker's `listPendingRuns` and `listDueTimers` scans stay fast, on `(namespace, status, created_at)` for the namespaced poll and recovery queries, on `created_at` for the dashboard's default newest-first listing, and on `(status, updated_at, workflow)` (`durable_runs_retention_idx`) so the retention sweep finds the runs a policy expired instead of reading the whole table ([what it buys](#the-retention-index)); on Postgres, the partial index `durable_runs_lifecycle_pending_idx` holds only the settled runs that still owe a [lifecycle event](/docs/durable/authoring/lifecycle-events), which the worker lists every 10 s; checkpoints are keyed `(run_id, seq)` with a `(run_id, name)` index for targeted reads and a `(run_id, parallel_group, seq)` index (`durable_step_checkpoints_group_idx`) for the run detail's per-fan reads; signal waiters are indexed on `run_id` (`durable_signal_waiters_run_idx`), which the [`ctx.all`](/docs/durable/authoring/child-workflows) join barrier's per-child lookup and the run-scoped waiter reads use; buffered signals are indexed on `token`; schedules on `(paused, next_fire_at)` for the tick's due scan; and the attributes table is indexed per `(key, value)` so [search-attribute](/docs/durable/concepts/workflows-and-steps#tags) filters push down to SQL.
 
 ### The retention index
 
@@ -264,9 +264,13 @@ async up() {
 
 The logger only needs a `warn(message: string)` method, which both `console` (the default) and AdonisJS's `Logger` satisfy.
 
-## Postgres: the per-step statements
+## The per-step statements
 
-On Postgres, the statements every workflow step runs (the run's lease, read and suspend, the step's `pending` row and its settled result, the turn's checkpoint reads) go to the `pg` connection as constant SQL text instead of being rebuilt by Knex's query builder on every call, which on a busy engine was about a fifth of its CPU. They run on the same Knex pool, and each is still announced as Knex's `query` event. A connection with Lucid's `debug` on keeps the query builder, so its `db:query` events show every statement as before, and so does a store inside a transaction (an app's `wrapInGlobalTransaction()` in tests).
+The statements every workflow step runs (the run's lease, read and suspend, the step's `pending` row and its settled result, the turn's checkpoint reads) go to the driver as constant SQL text instead of being rebuilt by Knex's query builder on every call, which on a busy engine was about a fifth of its CPU. This is done on Postgres (`pg`), and from the next 1.x minor also on MySQL (`mysql2`) and SQLite (`better-sqlite3`, which keeps up to 256 prepared statements per connection). Other SQLite drivers (`sqlite3`, `libsql`) keep the query builder. The statements run on the same Knex pool, and each is still announced as Knex's `query` event.
+
+A connection with Lucid's `debug` on keeps the query builder, so its `db:query` events show every statement as before, and so does a store inside a transaction (an app's `wrapInGlobalTransaction()` in tests). Without `debug`, **Lucid's `db:query` events and its query reporter do not see these statements**. A query watcher on those events sees fewer durable-store queries than before on MySQL and SQLite (on Postgres it already did). Listen on the Knex client's `query` event to see every statement.
+
+Where a dialect allows it, the writes that end a turn are folded into one statement each. The suspend, the lease release and the re-check of the positions the turn waits on are one statement on Postgres and SQLite and two on MySQL (no `RETURNING`). So are the terminal write, the release and the check for waiters. Starting a turn takes the lease, starts a `pending` run and reads its history in one statement on Postgres and two on MySQL. On SQLite it stays a few statements under the lease, which measured cheaper in process than one transaction. These are the optional [`beginTurn` / `settleTurn`](/docs/durable/stores#optional-turn-methods-beginturn--settleturn) store methods. Measured effect per dialect: [Performance](/docs/durable/performance).
 
 ### Prepared statements
 
@@ -305,6 +309,29 @@ SHOW CONFIG;   -- max_prepared_statements must be above 0; pool_mode says which 
 ```
 
 The statements name their columns rather than `*`, so a column the schema adds while a statement is prepared (another pod's boot during a rolling upgrade) does not break it.
+
+## Push wakeups (Postgres `LISTEN/NOTIFY`)
+
+By default an idle worker finds work by polling: the `durable:work` loop ticks every second while busy and backs off to at most every 5 s while idle (`--max-idle-interval`). It is woken sooner only by what it can know about: a run this process started or resumed, a control plane's nudge, a run queue's delivery, or a due time it read ahead. Without a control plane or a run queue, a run started by **another** process (a web pod with `drive: false`, or one with a custom `runDispatcher`) waits for the next poll.
+
+From the next 1.x minor, `wakeups: 'push'` turns on a wake bus over Postgres `LISTEN/NOTIFY`:
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  store: 'lucid',
+  stores: { lucid: stores.lucid({ connection: 'pg' }) },
+  wakeups: 'push', // default 'poll'
+})
+```
+
+- **What it carries.** A start the starting process does not run itself (no in-process dispatcher, no run queue) is published with one `pg_notify` on the store's pool, delivered when it commits. Every listening engine that receives it wakes its idle worker loop at once. It is a hint only: the poll still finds every run, and a notification lost while a listener is reconnecting is caught by the next poll (every reconnect also triggers one look for work).
+- **One extra connection per process.** Each engine opens one dedicated listening connection outside the Knex pool, so a long `LISTEN` never takes a pool slot. Count it in your connection budget (and in PgBouncer's: `LISTEN` needs a session, so point the store at Postgres directly or at a session-mode pool). It reconnects with backoff (250 ms up to 30 s). A one-off `node ace` command only publishes and opens no listener, unless `consumers: 'always'`.
+- **Channel name:** `durable_wake`, or `durable_wake_<schema>` when the durable tables live in a [schema](#database-schema), so two installs on one database stay apart (`wakeChannel(schema)` returns it).
+- **The worker idles longer.** With push on, an idle `durable:work` loop backs off to 30 s between polls instead of 5 s, since new work now arrives as a notification. This 30 s cap applies only with `wakeups: 'push'`. An explicit `--max-idle-interval` still wins. Recovery of a crashed instance's runs and execution timeouts are found at most that late, as with any idle interval.
+- **MySQL, SQLite and other stores:** `wakeups: 'push'` is ignored and the engine keeps polling, with the 5 s cap.
+- **Beside a control plane** (`controlPlanes.redis`) it is not built: the control plane's `enqueued` message already wakes the fleet.
+
+When to turn it on: Postgres, no control plane, and runs started by processes that do not drive them (web pods enqueuing for a worker fleet), where pickup latency matters. Measured with the real worker loop, cross-process pickup went from about 860 ms to 11 ms, and idle polling from 318 to 93 statements per minute per worker (see [Performance](/docs/durable/performance)).
 
 ## MySQL: longtext and collation
 

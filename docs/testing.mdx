@@ -154,7 +154,7 @@ They live on **two different subpaths**, and which one a kit is on is not arbitr
 | Kit | Import from | For |
 | --- | --- | --- |
 | `assertTransportConformance(transport, idPrefix?)` | `@adonis-agora/durable/testing` | a custom `Transport` |
-| `runStateStoreContract(name, factory)` | `@adonis-agora/durable/testing/conformance` | a custom `StateStore` |
+| `runStateStoreContract(name, factory)` | `@adonis-agora/durable/testing/conformance` | a custom `StateStore` (the optional members, including the [turn methods `beginTurn` / `settleTurn`](/docs/durable/stores#optional-turn-methods-beginturn--settleturn), are checked only when the store has them) |
 | `runAdmissionBackendContract(name, factory)` | `@adonis-agora/durable/testing/conformance` | a custom `AdmissionBackend` |
 | `runRunDispatchContract(name, factory)` | `@adonis-agora/durable/testing/conformance` | a custom `Transport` with a [run queue](/docs/durable/reliability/multi-instance#where-a-run-executes) (`dispatchRuns` + `onDispatchedRun`) |
 
