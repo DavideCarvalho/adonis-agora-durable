@@ -200,7 +200,7 @@ interleaved rounds per build, pinned to the same 4 CPUs as the database containe
 | step-to-step gap p50 (one at a time) | 3.1 → 1.2 ms | 8.8 → 3.8 ms | 0.27 → 0.03 ms |
 | empty run, statements | 13.8 → 3.5 | 13.9 → 5.3 | 13.8 → 8.4 |
 | 3 × `ctx.child`, statements | 97.8 → 54.0 | 101 → 67.3 | 101 → 88.3 |
-| dispatched `ctx.step` (BullMQ, 4 workers): SQL / step | 8.97 → 5.24 | – | – |
+| dispatched `ctx.step` (BullMQ, 4 workers): SQL / step | 8.97 → 5.24 (4.81 after the 1.x merge) | 12.0 → 8.41 (after the 1.x merge) | 13.0 → 8.81 (after the 1.x merge) |
 | `ctx.sleep` wake latency after due, p50 (real worker loop, 1 s tick) | 965 → 11 ms | 974 → 24 ms | 954 → 3.3 ms |
 | run started by another process, start → completed, p50 | 867 → 12 ms (LISTEN/NOTIFY) | 876 → 870 ms (no push without Redis) | 852 → 852 ms (no push without Redis) |
 | idle worker, SQL / min (steady state) | 316 → 29.5 | 436 → 436 (no push) | 316 → 316 (no push) |
@@ -209,6 +209,22 @@ interleaved rounds per build, pinned to the same 4 CPUs as the database containe
 Dispatched steps gain in SQL and engine CPU, but not in latency. Their cost sits in the broker (see
 `results-2-0.md`), which this branch leaves unchanged on purpose, so the wire protocol stays
 compatible.
+
+### Folding in the 1.x optimization line
+
+2.0 includes every gain of the non-breaking 1.x branch (`perf/durable-max-optimization`) that it did
+not already supersede:
+- the dialect-aware hot path (constant SQL on MySQL and SQLite)
+- the SQLite/MySQL step-result settle
+- the SQLite one-statement batched claim
+- the db transport's one-statement worker settle and its fresh-claim re-stamp skip
+- the BullMQ registry memo
+- the lazy pickup heartbeat for a single dispatched step
+
+The 1.x branch's own versions of the terminal settle, suspend, lease-and-read and fresh-local-step
+read are replaced by `beginTurn`/`settleTurn` and the frontier. One port, the one-statement run-queue
+pickup, measured worse on Postgres dispatched step latency and was dropped. The three-way numbers
+(master, 2.0 before the merge, after) are in `results-2-0.md`.
 
 ## Per-dialect plan
 

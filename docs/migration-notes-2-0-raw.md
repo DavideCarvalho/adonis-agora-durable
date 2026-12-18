@@ -164,6 +164,60 @@ Nothing here is released or versioned.
   measured win: the 1.x column probes in `hotReads` are one cached read per process; the
   `undefined`-namespace compatibility is replaced as described in 1.3.)
 
+## 1.7 The 1.x optimization branch, folded into 2.0
+
+2.0 includes every gain of `perf/durable-max-optimization` (the non-breaking 1.x release line) that
+2.0 did not already supersede, so 2.0 is a superset of what that 1.x release ships:
+
+- Taken as is (cherry-picked):
+  - The db transport's worker settles a task in one statement on Postgres, and skips re-stamping a
+    claim younger than half a lease (`228cca4f`).
+  - BullMQ reuses its merged worker-registry read for 250 ms across dispatches (`ba68be5d`).
+  - A single dispatched `ctx.step` gets the lazy pickup heartbeat, so no Redis `PUBLISH` is sent at
+    pickup for a sub-second step (`d39e2eb9`).
+  - Step results settle in fewer statements on SQLite and MySQL (`89674f30`).
+  - The store's hot statements are constant SQL on SQLite and MySQL too (`aa46e38e`). The hot path
+    now reports its dialect, and 2.0's Postgres-only statements are guarded.
+  - The benches run on every dialect (`a09a8901`).
+- Ported onto 2.0's contract:
+  - The batched pending-run claim on SQLite is one `UPDATE … RETURNING` (the claim part of
+    `3b410712`).
+- Ported, measured, and dropped:
+  - The run-queue pickup leasing, starting and reading the run in one `beginTurn` instead of a read
+    plus a lease (from `3f23abaa`). On the BullMQ dispatched bench (Postgres, 5 alternating rounds
+    against its parent) it saved 0.2 SQL statements per step but raised the step-to-step p50 from
+    324–350 to 352–383 ms and lowered throughput in most rounds, so 2.0 keeps its read-then-
+    `beginTurn` pickup.
+  - Dropping the per-column schema probe that A's hot path runs once per process on MySQL/SQLite
+    (10 statements at boot): tried, but it breaks the pre-revision-schema compatibility tests, and
+    the saving is one-off, so the probe stays.
+- Superseded by 2.0, so not taken:
+  - The one-UPDATE terminal settle (`5966f780`) and the terminal release (`cfcda2a5`): replaced by
+    `settleTurn`.
+  - The suspend-release-recheck (`aae8290f`): replaced by `settleTurn` with `waitSeqs`.
+  - The in-process pickup lease-and-read (`966fe6e4`): replaced by `beginTurn`.
+  - The fresh-local-step read skip (`a71f93e3`): replaced by the history frontier. The branch's
+    `local-step-reads.spec.ts` is kept and passes on 2.0.
+  - The run-create CTE with its attribute `DELETE` (`d9157cdc`): 2.0 drops the `DELETE`.
+  - The Postgres checkpoint upsert (`9e399db7`): 2.0 already has one on every dialect.
+  - The MySQL/SQLite one-statement terminal, suspend and lease-and-read of `3b410712`: 2.0's
+    `beginTurn`/`settleTurn` per dialect.
+  - The lifecycle-pending marker fix: 2.0 carries its own equivalent fix (the live publish resolves
+    an unresolved marker and is tracked by `drain`).
+  - The style commit `58658422` only touched superseded code.
+- **The 1.x branch's optional store methods `suspendRunReleasingLease` and
+  `settleRunReleasingLease` do not exist in 2.0.** A custom store that implemented them for that 1.x
+  release implements the required `settleTurn` instead (same semantics plus the waiter probe).
+  `tryLockRunAndGet` likewise becomes `beginTurn`.
+- Behaviour the 1.x branch introduced, and that 2.0 now also has:
+  - The lazy pickup heartbeat for a single dispatched step: a sub-second step no longer stamps
+    `lastHeartbeatAt` at pickup or emits a pickup `step.heartbeat` event. It is kept at pickup when
+    `remoteRedispatchMs` is under 10 s.
+  - The db transport's fresh-claim re-stamp skip.
+  - The 250 ms BullMQ registry memo.
+  - Lucid's `db:query` events and the query reporter no longer see the hot statements on MySQL and
+    SQLite unless `debug` is on, as was already the case on Postgres.
+
 ## 2. Data migration (1.x → 2.0)
 
 `migrateDurableTo2(db, connectionName?, { schema?, dryRun?, batchSize? = 5000 })`, also shipped as
