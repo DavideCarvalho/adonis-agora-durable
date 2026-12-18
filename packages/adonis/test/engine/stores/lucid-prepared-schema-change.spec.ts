@@ -65,9 +65,7 @@ describe.skipIf(postgres.length === 0).each(postgres)(
           await Promise.all(
             Array.from({ length: 6 }, async (_, i) => {
               expect((await store.getRun('r1'))?.id).toBe('r1');
-              expect(
-                await store.tryLockRunAndGet('r1', `owner-${round}-${i}`, 0, 0),
-              ).not.toBeNull();
+              // (`beginTurn` is not among them: 2.0 requires the 2.0 schema, every column present.)
               expect((await store.getCheckpoint('r1', 0))?.name).toBe('charge');
               expect(await store.listBufferedEvents('evt', 10)).toHaveLength(1);
             }),

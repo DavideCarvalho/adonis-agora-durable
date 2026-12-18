@@ -1,6 +1,6 @@
 import { WorkflowSuspended } from './errors.js';
 import type { StepCheckpoint } from './interfaces.js';
-import type { Compensation } from './workflow-ctx.js';
+import type { Compensation, HistoryFrontier } from './workflow-ctx.js';
 
 /**
  * Sticky continuations: the in-memory half of a run's turn, kept between turns so a dispatched step's
@@ -71,6 +71,11 @@ export class StickyContinuation {
    * missing, never stale.
    */
   readonly hints = new Map<number, StepCheckpoint>();
+  /**
+   * The body's history frontier (see `HistoryFrontier`), carried across its turns: only this body
+   * claims positions of the run while it stays warm, so the frontier stays valid between them.
+   */
+  frontier: HistoryFrontier | undefined;
 
   constructor(
     readonly runId: string,

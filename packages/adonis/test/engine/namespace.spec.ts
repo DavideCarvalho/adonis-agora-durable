@@ -165,7 +165,17 @@ describe('engine namespace partitioning (run-scoping core)', () => {
 
     await engine.runOne('legacy');
     await delay(20);
-    expect(ran).toEqual(['legacy']); // undefined namespace is NOT skipped
+    // 2.0: a run with no namespace is a `default` run (the 2.0 migration backfills the column), so a
+    // namespaced engine leaves it alone; 1.x ran it everywhere.
+    expect(ran).toEqual([]);
+    const defaults = new WorkflowEngine({ store });
+    defaults.register('w', '1', async (ctx) => {
+      ran.push(ctx.runId);
+      return 'ok';
+    });
+    await defaults.runOne('legacy');
+    await delay(20);
+    expect(ran).toEqual(['legacy']);
   });
 
   it('default-namespace engine behavior is unchanged (a plain run completes)', async () => {

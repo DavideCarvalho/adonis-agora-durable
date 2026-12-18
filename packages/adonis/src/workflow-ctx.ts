@@ -159,6 +159,12 @@ export interface CtxHost {
    */
   readonly replay?: Map<number, StepCheckpoint> | undefined;
   /**
+   * The run's history frontier (see {@link HistoryFrontier}): no checkpoint can exist past it, so a
+   * read there is answered from memory. Undefined ⇒ every position missing from {@link replay} is
+   * read from the store.
+   */
+  readonly frontier?: HistoryFrontier | undefined;
+  /**
    * The sticky continuation this ctx's body runs in, if any (see `sticky-continuation.ts`): every
    * primitive reports to it when it starts and settles, and a primitive started while the body is
    * detached (between turns) is refused before it does anything.
@@ -232,6 +238,31 @@ export interface CtxHost {
   interceptStep?<T>(invocation: StepInvocation, body: () => Promise<T>): Promise<T>;
 }
 
+/**
+ * The highest position of a run that anything may have written a checkpoint at, as far as the body's
+ * history read knows: the highest checkpoint seq or signal-waiter seq at the start of the turn, raised
+ * to every position the body itself has read since.
+ *
+ * Only a primitive that claimed a position can have anything written there: its own checkpoint, or
+ * the settle of something it registered (a dispatched step's `pending` row, a signal waiter, a
+ * child's wait, a timer). Those all sit at or below the frontier, so a position past it has no
+ * checkpoint, and reading it costs nothing. A read past the frontier raises it to that position, so
+ * the NEXT read of the same position (a re-check after the primitive registered a waiter there, a
+ * rewound `patched` position) goes to the store as before.
+ *
+ * Valid only while the turn holds the run's lease, and only when the history read that seeded it was
+ * taken under that lease: it is built by the engine from {@link StateStore.beginTurn}'s `frontier`.
+ */
+export class HistoryFrontier {
+  constructor(public seq: number) {}
+  /** Whether `seq` is past the frontier (no checkpoint can exist there); raises the frontier to it. */
+  claim(seq: number): boolean {
+    if (seq <= this.seq) return false;
+    this.seq = seq;
+    return true;
+  }
+}
+
 /** The per-run logical position counter. `rewind()` gives a position back (see `ctx.patched`). */
 class Position {
   private seq = -1;
@@ -267,7 +298,7 @@ export function createWorkflowCtx(
   compensations: Compensation[],
   workflow = '',
 ): InternalWorkflowCtx {
-  const { store, replay } = host;
+  const { store, replay, frontier } = host;
   const pos = new Position();
   // This ctx's identity in the ambient step scope (see `runInStepScope`): lets a primitive tell "I am
   // being called from inside one of MY step bodies" apart from another run's body executing inline.
@@ -277,9 +308,10 @@ export function createWorkflowCtx(
   // otherwise from the live store. Absence in the snapshot means "written after the snapshot" (the
   // signal/timer/child this resume wakes on, or nothing yet) — those MUST hit the store. Identical
   // behaviour to a raw `store.getCheckpoint`, just memoized for the completed prefix.
-  const readCheckpoint = (seq: number): Promise<StepCheckpoint | null> | StepCheckpoint => {
+  const readCheckpoint = (seq: number): Promise<StepCheckpoint | null> | StepCheckpoint | null => {
     const hit = replay?.get(seq);
     if (hit !== undefined) return hit;
+    if (frontier?.claim(seq)) return null;
     return store.getCheckpoint(runId, seq);
   };
 

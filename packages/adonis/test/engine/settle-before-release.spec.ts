@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { WorkflowEngine } from '../../src/engine.js';
 import type {
+  BeginTurnOptions,
   RemoteTask,
   RunStatus,
   StepCheckpoint,
   StepResult,
   Transport,
+  TurnStart,
   WorkflowRun,
 } from '../../src/interfaces.js';
 import { startRun } from '../../src/test-helpers.js';
@@ -319,16 +321,22 @@ describe("a replay's stale view of a remote step never overwrites its landed res
    * lease an hour out.
    */
   class SnapshotRaceStore extends InMemoryStateStore {
-    /** Called right after a `listCheckpoints` snapshot is taken, once. */
+    /** Called right after a turn's history snapshot is taken (with its lease), once. */
     afterSnapshot?: (() => Promise<void>) | undefined;
-    override async listCheckpoints(runId: string): Promise<StepCheckpoint[]> {
-      const snapshot = await super.listCheckpoints(runId);
+    override async beginTurn(
+      runId: string,
+      owner: string,
+      leaseUntilMs: number,
+      nowMs: number,
+      opts?: BeginTurnOptions,
+    ): Promise<TurnStart | null> {
+      const turn = await super.beginTurn(runId, owner, leaseUntilMs, nowMs, opts);
       const hook = this.afterSnapshot;
-      if (hook) {
+      if (hook && turn?.history) {
         this.afterSnapshot = undefined;
         await hook();
       }
-      return snapshot;
+      return turn;
     }
   }
 

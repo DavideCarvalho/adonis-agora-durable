@@ -48,12 +48,13 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
     return { db, s };
   }
 
-  it('creates a run without search attributes in two statements and no transaction', async () => {
+  it('creates a run without search attributes in one statement and no transaction', async () => {
     const { db, s } = await store();
     try {
       const sql = await statements(db, () => s.createRun(run('r1')));
       expect(opensTransaction(sql)).toBe(false);
-      expect(sql).toHaveLength(2);
+      // 2.0: the insert alone (1.x also cleared attribute rows a deleted run of the id could leave).
+      expect(sql).toHaveLength(1);
       expect((await s.getRun('r1'))?.status).toBe('pending');
     } finally {
       await db.manager.closeAll();

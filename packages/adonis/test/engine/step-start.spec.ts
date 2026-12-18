@@ -1,4 +1,5 @@
 import { WorkflowEngine } from '../../src/engine.js';
+import type { StepCheckpoint } from '../../src/interfaces.js';
 import { InMemoryStateStore } from '../../src/testing/in-memory-state-store.js';
 
 /**
@@ -9,7 +10,7 @@ import { InMemoryStateStore } from '../../src/testing/in-memory-state-store.js';
 describe('WorkflowEngine — local step start visibility', () => {
   it('persists a `running` checkpoint and emits `step.started` while the body is in flight', async () => {
     const store = new InMemoryStateStore();
-    const engine = new WorkflowEngine({ store });
+    const engine = new WorkflowEngine({ store, trackStepStart: true });
 
     let release = () => {};
     const gate = new Promise<void>((resolve) => {
@@ -76,6 +77,64 @@ describe('WorkflowEngine — local step start visibility', () => {
     release();
     await engine.waitForRun('run1');
 
+    expect((await store.getCheckpoint('run1', 0))?.status).toBe('completed');
+  });
+
+  it('by default writes the `running` marker only for a step still running after `afterMs`', async () => {
+    const store = new InMemoryStateStore();
+    const engine = new WorkflowEngine({ store, trackStepStart: { afterMs: 30 } });
+    const writes: string[] = [];
+    const save = store.saveCheckpoint.bind(store);
+    store.saveCheckpoint = async (cp) => {
+      writes.push(`${cp.seq}:${cp.status}`);
+      return save(cp);
+    };
+    const insert = store.insertCheckpointIfAbsent?.bind(store);
+    if (insert) {
+      Object.defineProperty(store, 'insertCheckpointIfAbsent', {
+        value: async (cp: StepCheckpoint) => {
+          writes.push(`${cp.seq}:${cp.status}`);
+          return insert(cp);
+        },
+      });
+    }
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engine.register('wf', '1', async (ctx) => {
+      await ctx.localStep('fast', async () => 1);
+      await ctx.localStep('slow', async () => {
+        await gate;
+        return 2;
+      });
+      return 'ok';
+    });
+    await engine.start('wf', {}, 'run1');
+    // The slow step shows up as `running` once it has run for `afterMs`.
+    await vi.waitFor(async () => {
+      expect((await store.getCheckpoint('run1', 1))?.status).toBe('running');
+    });
+    release();
+    await engine.waitForRun('run1');
+    expect((await store.getCheckpoint('run1', 1))?.status).toBe('completed');
+    // The fast step wrote one checkpoint, the slow one its marker and then its outcome.
+    expect(writes).toEqual(['0:completed', '1:running', '1:completed']);
+  });
+
+  it('a marker whose timer fires late never overwrites the settled checkpoint', async () => {
+    const store = new InMemoryStateStore();
+    const engine = new WorkflowEngine({ store, trackStepStart: { afterMs: 5 } });
+    engine.register('wf', '1', async (ctx) => {
+      await ctx.localStep('s', async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return 1;
+      });
+      return 'ok';
+    });
+    await engine.start('wf', {}, 'run1');
+    await engine.waitForRun('run1');
+    await new Promise((r) => setTimeout(r, 20));
     expect((await store.getCheckpoint('run1', 0))?.status).toBe('completed');
   });
 });

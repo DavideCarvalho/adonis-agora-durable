@@ -31,15 +31,11 @@ describe('the in-process pickup', () => {
       const store = new InMemoryStateStore();
       const engine = new WorkflowEngine({ store });
       engine.register('wf', '1', async () => 'ok');
-      // The table is gone: the turn's first write — flipping the run to `running` (a compare-and-set
-      // on `pending`) — throws.
-      const updateRunIf = store.updateRunIf.bind(store);
-      vi.spyOn(store, 'updateRunIf').mockImplementation(async (runId, expected, patch) => {
-        if (patch.status === 'running') {
-          throw new Error('relation "durable_workflow_runs" does not exist');
-        }
-        return updateRunIf(runId, expected, patch);
-      });
+      // The table is gone: the turn's first write — beginning the turn (the lease that also flips the
+      // run to `running`) — throws.
+      vi.spyOn(store, 'beginTurn').mockRejectedValue(
+        new Error('relation "durable_workflow_runs" does not exist'),
+      );
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       // `start` enqueues; the in-process dispatcher picks the run up in the background.

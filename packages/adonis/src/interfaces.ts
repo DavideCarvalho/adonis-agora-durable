@@ -444,6 +444,65 @@ export interface BufferedSignalRow {
   payload: unknown;
 }
 
+/** How {@link StateStore.settleTurn} lets go of the lease. */
+export interface SettleTurnOptions {
+  release: 'always' | 'unlessWakeRequested';
+  /** Checkpoint seqs to report back as settled (see {@link TurnSettle.settledSeqs}). */
+  waitSeqs?: readonly number[] | undefined;
+  /** The run holds no singleton slot: a terminal settle has no admission marker to drop. */
+  slotFree?: boolean | undefined;
+}
+
+/** The outcome of {@link StateStore.settleTurn}. */
+export interface TurnSettle {
+  applied: boolean;
+  /** The lease is no longer the caller's (meaningful when `applied`). */
+  released: boolean;
+  /** The `waitSeqs` whose checkpoints were settled, read after the release. */
+  settledSeqs: number[];
+  /**
+   * Whether the run carried a {@link WorkflowRun.wakeRequestedAt} when the outcome was written, when
+   * the store reads it back (`undefined`: not known). A run never asked for a wake has no wake
+   * reasons kept to clean up.
+   */
+  woken?: boolean | undefined;
+}
+
+/** What {@link StateStore.beginTurn} does besides taking the lease. */
+export interface BeginTurnOptions {
+  /**
+   * Flip a `pending` run to `running` (and stamp its `updatedAt` with `nowMs`) when its workflow is one
+   * of these, each given as {@link turnStartKey}`(workflow, version)`: the workflows the caller will
+   * run as soon as it holds the lease. A run of any other workflow keeps its status.
+   */
+  startWorkflows?: readonly string[] | undefined;
+  /** Read the run's history (and its frontier) after taking the lease. */
+  history?: boolean | undefined;
+  /** Statuses whose runs are neither leased nor returned (e.g. the terminal ones). */
+  skipStatuses?: readonly RunStatus[] | undefined;
+  /**
+   * Only lease a run whose namespace is one of these (a missing namespace matches when `'default'`
+   * is listed, as `namespaceFilterValues` builds it). Omit for any namespace.
+   */
+  namespaces?: readonly string[] | undefined;
+}
+
+/** How {@link BeginTurnOptions.startWorkflows} names a workflow version. */
+export function turnStartKey(workflow: string, version: string): string {
+  return `${workflow}\u001f${version}`;
+}
+
+/** A turn begun by {@link StateStore.beginTurn}: the leased run as it reads after the call. */
+export interface TurnStart {
+  run: WorkflowRun;
+  /** This call flipped the run from `pending` to `running` (`run.status` reads `running`). */
+  started: boolean;
+  /** The run's checkpoints, when `history` was asked for (see {@link StateStore.beginTurn}). */
+  history?: StepCheckpoint[] | undefined;
+  /** The highest checkpoint or waiter seq of the run, `-1` for none; with `history`. */
+  frontier?: number | undefined;
+}
+
 export interface StateStore {
   /**
    * Provision the tables/collections this store needs, idempotently. Called on boot when the
@@ -483,6 +542,33 @@ export interface StateStore {
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
   ): Promise<boolean>;
+
+  /**
+   * End `owner`'s turn of `runId` with its outcome, in one atomic step where the store can (one
+   * statement on Postgres and SQLite): {@link updateRunIf}`(runId, expectedStatuses, patch)`, and, when
+   * that applied, let go of the lease `owner` holds in the SAME write:
+   *
+   * - `release: 'always'` (a terminal outcome): clear the lease if `owner` holds it.
+   * - `release: 'unlessWakeRequested'` (a suspend): clear it only while the run carries no
+   *   {@link WorkflowRun.wakeRequestedAt}, exactly like {@link releaseRunLockUnlessWakeRequested}.
+   *
+   * `released` is `true` when the lease is not `owner`'s any more (released by this call, or already
+   * someone else's), `false` when a wake request kept it. With `waitSeqs`, `settledSeqs` lists those of
+   * them whose checkpoint is `completed` or `failed`, read in the same atomic step, AFTER the release:
+   * a result that landed before the release is seen here, one that lands after it finds the lease free
+   * (see the engine's suspend). When `patch` settles the run terminally, the singleton admission marker
+   * is dropped from its tags as {@link updateRunIf} does, unless `slotFree` says the run holds no slot
+   * (then the store need not read the tags first).
+   *
+   * Not applied (`applied: false`): nothing is written and the lease is left as it was.
+   */
+  settleTurn(
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle>;
 
   /**
    * Atomically claim a singleton slot for `runId` — the store half of the `singleton` gate. Required
@@ -751,19 +837,28 @@ export interface StateStore {
    */
   tryLockRun(runId: string, owner: string, leaseUntilMs: number, nowMs: number): Promise<boolean>;
   /**
-   * {@link tryLockRun}, resolving the run as it reads once locked (`null` when the lease was not
-   * acquired, or the run does not exist): the engine takes a run's lease and reads it in one round
-   * trip where the store can. The read honors the store's read scope like {@link getRun}; a run
-   * outside it is not locked.
+   * Begin a turn of `runId` for `owner`, in one atomic step where the store can (one statement on
+   * Postgres): take the run's lease exactly like {@link tryLockRun}, optionally start it (flip
+   * `pending` → `running`, stamping `updatedAt`; see {@link BeginTurnOptions.startWorkflows}), and
+   * optionally read its history. Resolves `null`, and
+   * changes nothing, when the lease is held by someone else, the run does not exist, its status is in
+   * `opts.skipStatuses`, or it is outside `opts.namespaces` or the store's read scope.
    *
-   * Optional: a store that omits it gets a {@link getRun} and a {@link tryLockRun}.
+   * The history is the run's checkpoints in `seq` order, with `input` left out of `completed` ones
+   * (as a replay needs them), read AFTER the lease was taken, plus the run's history frontier: the
+   * highest `seq` of any checkpoint or signal waiter of the run (`-1` when it has neither). Nothing
+   * can be written past the frontier while the lease is held, which lets a turn skip reading those
+   * positions (see `HistoryFrontier`).
+   *
+   * Required in 2.0 (it replaces 1.x's optional `tryLockRunAndGet`).
    */
-  tryLockRunAndGet?(
+  beginTurn(
     runId: string,
     owner: string,
     leaseUntilMs: number,
     nowMs: number,
-  ): Promise<WorkflowRun | null>;
+    opts?: BeginTurnOptions,
+  ): Promise<TurnStart | null>;
 
   /**
    * Release a run's recovery lease so another instance can pick it up (e.g. once it suspends).

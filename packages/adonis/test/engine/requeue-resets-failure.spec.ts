@@ -217,8 +217,9 @@ describe('requeue of a FAILED run resets its failure state so replay re-executes
     expect((await store.getRun('rf'))?.error).toBeTruthy();
 
     await engine.requeue('rf');
-    // Immediately after requeue (before the re-execution fails again) the stale error is GONE.
-    expect((await store.getRun('rf'))?.status).toBe('pending');
+    // Immediately after requeue (before the re-execution fails again) the stale error is GONE. The
+    // re-execution may already have begun (a 2.0 turn starts the run with its lease).
+    expect(['pending', 'running']).toContain((await store.getRun('rf'))?.status);
     expect((await store.getRun('rf'))?.error).toBeUndefined();
   });
 

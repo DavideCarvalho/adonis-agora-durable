@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { WorkflowEngine } from '../../src/engine.js';
 import type {
+  BeginTurnOptions,
   RemoteTask,
   RunStatus,
   StepCheckpoint,
   StepResult,
   Transport,
+  TurnStart,
   WorkflowRun,
 } from '../../src/interfaces.js';
 import { InMemoryStateStore } from '../../src/testing/in-memory-state-store.js';
@@ -60,12 +62,23 @@ async function until(check: () => boolean | Promise<boolean>, max = 1_000): Prom
   throw new Error('condition not met');
 }
 
-/** Counts history snapshots (full replays). */
+/** Counts history snapshots (full replays): read with a turn's lease, or on their own. */
 class CountingStore extends InMemoryStateStore {
   snapshots = 0;
   override async listCheckpointsForReplay(runId: string): Promise<StepCheckpoint[]> {
     this.snapshots += 1;
     return super.listCheckpointsForReplay(runId);
+  }
+  override async beginTurn(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ): Promise<TurnStart | null> {
+    const turn = await super.beginTurn(runId, owner, leaseUntilMs, nowMs, opts);
+    if (turn?.history) this.snapshots += 1;
+    return turn;
   }
 }
 
@@ -426,19 +439,22 @@ describe.each([false, true])('sticky continuations (store round-trip methods: %s
 
 describe('the first turn of a run', () => {
   it('does not resurrect a run cancelled between its read and its start', async () => {
-    // The run is read `pending`, then cancelled before the turn marks it `running`.
+    // The run is cancelled right before the turn's lease, which starts it in the same step: a
+    // cancelled run is not `pending`, so the turn neither starts nor runs it.
     class CancelBeforeStart extends InMemoryStateStore {
       armed = true;
-      override async updateRunIf(
+      override async beginTurn(
         runId: string,
-        expected: RunStatus[],
-        patch: Partial<WorkflowRun>,
-      ): Promise<boolean> {
-        if (this.armed && patch.status === 'running') {
+        owner: string,
+        leaseUntilMs: number,
+        nowMs: number,
+        opts?: BeginTurnOptions,
+      ): Promise<TurnStart | null> {
+        if (this.armed) {
           this.armed = false;
           await super.updateRun(runId, { status: 'cancelled' });
         }
-        return super.updateRunIf(runId, expected, patch);
+        return super.beginTurn(runId, owner, leaseUntilMs, nowMs, opts);
       }
     }
     const store = new CancelBeforeStart();

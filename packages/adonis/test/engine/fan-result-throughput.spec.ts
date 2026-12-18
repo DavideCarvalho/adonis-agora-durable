@@ -298,8 +298,12 @@ describe('wide step fan result throughput', () => {
       });
       expect(r.run?.status).toBe('completed');
       expect(r.run?.output).toEqual(outputs(8_000));
-      // One dispatching turn, then one per settled wave.
-      expect(r.turns).toBe(5);
+      // One dispatching turn, then one per settled wave — at most two per wave: a wave whose last
+      // results settle on two instances while the parent's turn holds the lease asks for one more
+      // turn when that turn read the fan before them (how often depends on the store's latency;
+      // with one round trip per turn start in 2.0 it shows here). Never one per result.
+      expect(r.turns).toBeGreaterThanOrEqual(5);
+      expect(r.turns).toBeLessThanOrEqual(1 + 2 * 4);
       expect(r.callsPerResult).toBeLessThanOrEqual(0.1);
       expect(r.barrierReads).toBeLessThanOrEqual(4 * 3 * 3);
     }

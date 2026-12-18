@@ -142,42 +142,43 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
   });
 });
 
-describe('the engine reads a turn through listCheckpointsForReplay', () => {
-  it('reads the replay snapshot without inputs, and falls back to listCheckpoints', async () => {
-    for (const hasReplayRead of [true, false]) {
-      const inner = new InMemoryStateStore();
-      const calls = { replay: 0, list: 0 };
-      const store = Object.create(inner) as StateStore;
-      store.listCheckpoints = async (runId) => {
-        calls.list += 1;
-        return inner.listCheckpoints(runId);
-      };
-      Object.defineProperty(store, 'listCheckpointsForReplay', {
-        value: hasReplayRead
-          ? async (runId: string) => {
-              calls.replay += 1;
-              return inner.listCheckpointsForReplay(runId);
-            }
-          : undefined,
-      });
-      const transport = new HeldTransport();
-      // Every turn replays (no sticky continuation), so each one takes the snapshot this pins.
-      const engine = new WorkflowEngine({
-        store,
-        transports: [{ id: 't', transport }],
-        stickyRuns: 0,
-      });
-      engine.register('chat', '1', async (ctx) => ctx.step(STEP, { prompt: 'p' }));
-      await startRun(engine, 'chat', {}, 'r1');
-      await transport.result?.(ok(transport.dispatched[0] as RemoteTask));
-      await until(async () => (await inner.getRun('r1'))?.status === 'completed');
-      if (hasReplayRead) {
-        expect(calls.replay).toBeGreaterThanOrEqual(2);
-        expect(calls.list).toBe(0);
-      } else {
-        expect(calls.list).toBeGreaterThanOrEqual(2);
+describe('the engine reads a turn through beginTurn', () => {
+  it("reads each turn's history with its lease, without inputs, and never lists every column", async () => {
+    const inner = new InMemoryStateStore();
+    const calls = { history: 0, replay: 0, list: 0 };
+    const store = Object.create(inner) as StateStore;
+    store.listCheckpoints = async (runId) => {
+      calls.list += 1;
+      return inner.listCheckpoints(runId);
+    };
+    store.listCheckpointsForReplay = async (runId) => {
+      calls.replay += 1;
+      return inner.listCheckpointsForReplay(runId);
+    };
+    store.beginTurn = async (runId, owner, until, now, opts) => {
+      const turn = await inner.beginTurn(runId, owner, until, now, opts);
+      if (turn?.history) {
+        calls.history += 1;
+        for (const cp of turn.history) {
+          if (cp.status === 'completed') expect(cp.input).toBeUndefined();
+        }
       }
-    }
+      return turn;
+    };
+    const transport = new HeldTransport();
+    // Every turn replays (no sticky continuation), so each one takes the snapshot this pins.
+    const engine = new WorkflowEngine({
+      store,
+      transports: [{ id: 't', transport }],
+      stickyRuns: 0,
+    });
+    engine.register('chat', '1', async (ctx) => ctx.step(STEP, { prompt: 'p' }));
+    await startRun(engine, 'chat', {}, 'r1');
+    await transport.result?.(ok(transport.dispatched[0] as RemoteTask));
+    await until(async () => (await inner.getRun('r1'))?.status === 'completed');
+    expect(calls.history).toBeGreaterThanOrEqual(2);
+    expect(calls.replay).toBe(0);
+    expect(calls.list).toBe(0);
   });
 });
 

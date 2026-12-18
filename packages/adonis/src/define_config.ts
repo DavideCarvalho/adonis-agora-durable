@@ -256,13 +256,13 @@ export interface BaseDurableConfig {
    */
   traceparent?: () => string | undefined;
   /**
-   * Persist a `running` checkpoint the moment a **local** step's body begins, so an in-flight step is
-   * visible in the dashboard and the REST/CLI listings before it finishes — not only once it settles.
-   * Default `true`. Set `false` on hot paths with many short local steps to halve their checkpoint
-   * writes; the live `step.started` event still fires either way, so you only lose the visibility that
-   * survives a page reload.
+   * When a **local** step's body begins, persist a `running` checkpoint so an in-flight step is
+   * visible in the dashboard and the REST/CLI listings before it finishes. Default
+   * `{ afterMs: 1000 }`: only a step still running after a second writes it, so a fast step costs one
+   * checkpoint write instead of two. `true` writes it before every step (the 1.x default); `false`
+   * never does. The live `step.started` event fires either way.
    */
-  trackStepStart?: boolean;
+  trackStepStart?: boolean | { afterMs: number };
   /** Recovery lease duration in ms. Default 30s. */
   leaseMs?: number;
   /**

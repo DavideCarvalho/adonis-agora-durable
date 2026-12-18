@@ -141,6 +141,7 @@ export async function assertMidTurnChildWake(opts: {
     new Proxy(inner, {
       get(target, prop, receiver) {
         const value = Reflect.get(target, prop, receiver);
+        if (prop === 'settleTurn') return composedSettleTurn(receiver as StateStore, inner);
         if (label === 'a' && settled) {
           // The holder's post-turn re-check reads `hasSignalWaiter` first: refused.
           if (opts.holderSkipsItsRecheck && prop === 'hasSignalWaiter') {
@@ -160,7 +161,14 @@ export async function assertMidTurnChildWake(opts: {
           }
         }
         if (prop === 'updateRunIf') {
-          return async (runId: string, statuses: never, patch: { status?: string }) => {
+          return async (
+            runId: string,
+            statuses: never,
+            patch: { status?: string; wakeRequestedAt?: number },
+          ) => {
+            // A refused wake's request for another turn (its stamp): the refusal acted on. A wake
+            // refused in a 2.0 run-queue pickup goes straight to it, without a `tryLockRun`.
+            if (runId === 'p' && patch.wakeRequestedAt !== undefined) refusedLeases.push(label);
             if (opts.storeRefusesTheStamp && 'wakeRequestedAt' in patch) {
               throw new Error('no column wake_requested_at');
             }
@@ -341,6 +349,17 @@ export async function assertSingleInstanceSingletonFan(opts: {
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
+      if (prop === 'settleTurn') return composedSettleTurn(receiver as StateStore, inner);
+      if (prop === 'beginTurn') {
+        return async (...args: Parameters<InMemoryStateStore['beginTurn']>) => {
+          const turn = await inner.beginTurn(...args);
+          if (args[0] === 'p' && !turn && parked) {
+            const held = await inner.getRun('p');
+            if (held?.lockedUntil !== undefined && held.lockedUntil > args[3]) refused += 1;
+          }
+          return turn;
+        };
+      }
       if (prop === 'updateRunIf') {
         return async (runId: string, statuses: never, patch: { status?: string }) => {
           // The fan's suspend: the first one with a child out (a `running` placeholder).
@@ -437,6 +456,33 @@ export async function assertSingleInstanceSingletonFan(opts: {
     base: 'base-1',
     phase: 'done',
   });
+}
+
+/**
+ * {@link StateStore.settleTurn} composed through `store` (a proxy of this contract): its
+ * `updateRunIf`, then its release, then the read-back, so the proxy's hooks on each (a held suspend,
+ * a holder that goes down before its release) apply to the fused write as they did to the 1.x steps.
+ */
+function composedSettleTurn(
+  store: StateStore,
+  inner: InMemoryStateStore,
+): StateStore['settleTurn'] {
+  return async (runId, owner, expected, patch, opts) => {
+    const applied = await store.updateRunIf(runId, expected, patch);
+    if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    let released = true;
+    if (opts.release === 'always') await store.releaseRunLock(runId, owner);
+    else
+      released = store.releaseRunLockUnlessWakeRequested
+        ? await store.releaseRunLockUnlessWakeRequested(runId, owner)
+        : (await store.releaseRunLock(runId, owner), true);
+    const settledSeqs: number[] = [];
+    for (const seq of new Set(opts.waitSeqs ?? [])) {
+      const status = (await inner.getCheckpoint(runId, seq))?.status;
+      if (status === 'completed' || status === 'failed') settledSeqs.push(seq);
+    }
+    return { applied: true, released, settledSeqs };
+  };
 }
 
 /** The holder/refuser failures every mid-turn case runs under (see {@link assertMidTurnChildWake}). */

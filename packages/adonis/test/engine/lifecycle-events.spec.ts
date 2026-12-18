@@ -292,6 +292,12 @@ describe('lifecycle delivery guarantees', () => {
       if (id === 'i1') patches.push(patch);
       return updateRunIf(id, expected, patch);
     };
+    // A turn's terminal write goes through `settleTurn` (2.0).
+    const settleTurn = store.settleTurn.bind(store);
+    store.settleTurn = async (id, owner, expected, patch, opts) => {
+      if (id === 'i1') patches.push(patch);
+      return settleTurn(id, owner, expected, patch, opts);
+    };
     engine.register('ingest', '1', async () => 'ok');
     engine.register('refresh', '1', async () => 'refreshed', {
       onEvent: [runCompletedEvent('ingest')],

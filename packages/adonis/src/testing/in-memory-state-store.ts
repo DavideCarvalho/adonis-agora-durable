@@ -1,5 +1,6 @@
 import type {
   AttributeFilter,
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointQuery,
   CheckpointStat,
@@ -14,14 +15,17 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  TurnSettle,
+  TurnStart,
   WorkflowRun,
 } from '../interfaces.js';
-import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES } from '../interfaces.js';
+import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES, turnStartKey } from '../interfaces.js';
 import { namespaceMatches, normalizeNamespace } from '../namespaces.js';
 import { checkpointStatsOf, queryCheckpointsOf } from '../run-detail-summary.js';
 import { mergeRunFacetRows } from '../run-facets.js';
@@ -145,12 +149,6 @@ export class InMemoryStateStore implements StateStore {
     results: StepResultSettlement[],
   ) => Promise<(SettledStepResult | null)[]>;
   readonly insertCheckpointIfAbsent?: (checkpoint: StepCheckpoint) => Promise<boolean>;
-  readonly tryLockRunAndGet?: (
-    runId: string,
-    owner: string,
-    leaseUntilMs: number,
-    nowMs: number,
-  ) => Promise<WorkflowRun | null>;
   readonly claimPendingRuns?: (
     limit: number,
     owner: string,
@@ -167,8 +165,6 @@ export class InMemoryStateStore implements StateStore {
     if (this.roundTripMethods) {
       this.settleResultsIfPending = (results) => this.settleResultsFallback(results);
       this.insertCheckpointIfAbsent = (cp) => this.insertIfAbsentFallback(cp);
-      this.tryLockRunAndGet = (runId, owner, until, now) =>
-        this.lockAndGetFallback(runId, owner, until, now);
       this.claimPendingRuns = async (limit, owner, until, now, namespace) => {
         const claimed: WorkflowRun[] = [];
         for (const run of await this.listPendingRuns(Number.MAX_SAFE_INTEGER, namespace)) {
@@ -338,6 +334,34 @@ export class InMemoryStateStore implements StateStore {
     this.runs.set(runId, next);
     if ('searchAttributes' in patch) this.reindexAttributes(runId, next.searchAttributes);
     return true;
+  }
+
+  /**
+   * {@link StateStore.settleTurn} composed from this store's own overridable steps — the outcome
+   * ({@link updateRunIf}), then the release, then the read-back — rather than one atomic step: a test
+   * subclass that holds or fails one of them stages the same races as against a 1.x store, so the
+   * engine's handling of a store without the fused write stays covered. The SQL stores implement it
+   * as one statement (see the conformance kit).
+   */
+  async settleTurn(
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle> {
+    const applied = await this.updateRunIf(runId, expectedStatuses, patch);
+    if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    let released = true;
+    if (opts.release === 'always') await this.releaseRunLock(runId, owner);
+    else released = await this.releaseRunLockUnlessWakeRequested(runId, owner);
+    const settledSeqs: number[] = [];
+    for (const seq of new Set(opts.waitSeqs ?? [])) {
+      const status = this.checkpoints.get(this.key(runId, seq))?.status;
+      if (status === 'completed' || status === 'failed') settledSeqs.push(seq);
+    }
+    const woken = this.runs.get(runId)?.wakeRequestedAt !== undefined;
+    return { applied: true, released, settledSeqs, woken };
   }
 
   async pullRunWakesIn(runIds: string[], wakeAt: number): Promise<void> {
@@ -551,6 +575,52 @@ export class InMemoryStateStore implements StateStore {
       .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
       .slice(0, limit)
       .map(copyRun);
+  }
+
+  async beginTurn(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts: BeginTurnOptions = {},
+  ): Promise<TurnStart | null> {
+    // Synchronous up to the copy below: the lease, the start and the history read are one atomic step.
+    const run = this.runs.get(runId);
+    if (!run || !this.inScope(run)) return null;
+    if (run.lockedUntil !== undefined && run.lockedUntil > nowMs) return null;
+    if (opts.skipStatuses?.includes(run.status)) return null;
+    if (
+      opts.namespaces !== undefined &&
+      !opts.namespaces.some((ns) => namespaceMatches(run.namespace, ns))
+    ) {
+      return null;
+    }
+    run.lockedBy = owner;
+    run.lockedUntil = leaseUntilMs;
+    const started =
+      run.status === 'pending' &&
+      opts.startWorkflows?.includes(turnStartKey(run.workflow, run.workflowVersion)) === true;
+    if (started) {
+      run.status = 'running';
+      run.updatedAt = new Date(nowMs);
+    }
+    if (opts.history !== true) return { run: copyRun(run), started };
+    const rows = [...this.checkpoints.values()]
+      .filter((cp) => cp.runId === runId)
+      .sort((a, b) => a.seq - b.seq);
+    this.lastCheckpointRowsRead = rows.length;
+    this.checkpointRowsRead += rows.length;
+    let frontier = -1;
+    const history = rows.map((cp) => {
+      if (cp.seq > frontier) frontier = cp.seq;
+      if (cp.status !== 'completed') return { ...cp };
+      const { input: _input, ...rest } = cp;
+      return rest;
+    });
+    for (const waiter of this.signalWaiters.values()) {
+      if (waiter.runId === runId && waiter.seq > frontier) frontier = waiter.seq;
+    }
+    return { run: copyRun(run), started, history, frontier };
   }
 
   async tryLockRun(

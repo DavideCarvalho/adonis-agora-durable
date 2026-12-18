@@ -460,11 +460,12 @@ describe('ctx.all folding', () => {
     const store = new Proxy(inner, {
       get(target, prop, receiver) {
         const value = Reflect.get(target, prop, receiver);
-        if (prop !== 'listCheckpoints') return value;
-        return async (runId: string) => {
-          const rows = await inner.listCheckpoints(runId);
-          if (runId === 'p') rowsPerTurn.push(rows.length);
-          return rows;
+        // A turn's history arrives with its lease (`beginTurn`, 2.0).
+        if (prop !== 'beginTurn') return value;
+        return async (...args: Parameters<InMemoryStateStore['beginTurn']>) => {
+          const turn = await inner.beginTurn(...args);
+          if (args[0] === 'p' && turn?.history) rowsPerTurn.push(turn.history.length);
+          return turn;
         };
       },
     });

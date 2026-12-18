@@ -334,9 +334,25 @@ describe('DurableProvider', () => {
     expect(store.statusesFor('a')).toEqual(['completed']);
   });
 
-  it('keeps the `running` checkpoint write when trackStepStart is omitted (default on)', async () => {
+  it('defers the `running` checkpoint when trackStepStart is omitted (2.0 default)', async () => {
     const store = new CheckpointSpyStore();
     const { app, resolve } = fakeApp({ store: 'spy', stores: { spy: async () => store } });
+    new DurableProvider(app).register();
+    const engine = await resolve();
+    engine.register('wf', '1', async (ctx) => ctx.localStep('a', async () => 1));
+    await engine.start('wf', {}, 'track-default');
+    await engine.waitForRun('track-default');
+    // A step faster than `afterMs` (1s) writes its outcome only.
+    expect(store.statusesFor('a')).toEqual(['completed']);
+  });
+
+  it('keeps the `running` checkpoint write before every step with trackStepStart: true', async () => {
+    const store = new CheckpointSpyStore();
+    const { app, resolve } = fakeApp({
+      store: 'spy',
+      stores: { spy: async () => store },
+      trackStepStart: true,
+    });
     new DurableProvider(app).register();
     const engine = await resolve();
     engine.register('wf', '1', async (ctx) => ctx.localStep('a', async () => 1));

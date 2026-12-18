@@ -43,12 +43,14 @@ describe.skipIf(postgres.length === 0).each(postgres)('the Lucid store hot path 
       const listen = (q: { sql: string }) => seen.push(q.sql);
       knex.on('query', listen);
       await store.createRun(run());
-      expect(await store.tryLockRunAndGet('r1', 'a', 2_000, 1_000)).toMatchObject({
+      expect(
+        (await store.beginTurn('r1', 'a', 2_000, 1_000, { history: true }))?.run,
+      ).toMatchObject({
         id: 'r1',
         lockedBy: 'a',
       });
       knex.off('query', listen);
-      expect(seen.some((sql) => sql.includes('returning "id", "workflow"'))).toBe(true);
+      expect(seen.some((sql) => sql.includes('returning r."id", r."workflow"'))).toBe(true);
       // The hot statements name their columns: a prepared `*` breaks when a column is added.
       expect(seen.some((sql) => /select \*|returning \*/.test(sql))).toBe(false);
       expect(seen.some((sql) => sql.startsWith('insert into "durable_workflow_runs"'))).toBe(true);

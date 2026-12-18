@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { WorkflowEngine } from '../../src/engine.js';
-import type { WorkflowRun } from '../../src/interfaces.js';
+import type { BeginTurnOptions, TurnStart, WorkflowRun } from '../../src/interfaces.js';
 import { InMemoryStateStore } from '../../src/testing/in-memory-state-store.js';
 
 const flush = (): Promise<void> => new Promise<void>((r) => setTimeout(r, 0));
@@ -72,6 +72,25 @@ class GatedWriteStore extends InMemoryStateStore {
       return r;
     }
     return super.getRun(runId);
+  }
+
+  // A turn reads its run through `beginTurn` (2.0): gated like a `get`, after the skipped reads.
+  override async beginTurn(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ): Promise<TurnStart | null> {
+    const g = this.gate;
+    if (g?.op === 'get' && runId === g.runId && (g.skip ?? 0) === 0) {
+      this.writeStarted = true;
+      await this.barrier;
+      const r = await super.beginTurn(runId, owner, leaseUntilMs, nowMs, opts);
+      this.writeCompleted = true;
+      return r;
+    }
+    return super.beginTurn(runId, owner, leaseUntilMs, nowMs, opts);
   }
 }
 

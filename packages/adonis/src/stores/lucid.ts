@@ -7,6 +7,7 @@ import type {
 import { RunAlreadyExistsError } from '../errors.js';
 import type {
   AttributeFilter,
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointNameKind,
   CheckpointQuery,
@@ -22,14 +23,17 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  TurnSettle,
+  TurnStart,
   WorkflowRun,
 } from '../interfaces.js';
-import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES } from '../interfaces.js';
+import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES, turnStartKey } from '../interfaces.js';
 import { namespaceFilterValues, normalizeNamespace } from '../namespaces.js';
 import { mergeRunFacetRows } from '../run-facets.js';
 import { runPageWindow } from '../run-pagination.js';
@@ -79,6 +83,7 @@ import {
   settlementToRow,
 } from './lucid-mappers.js';
 import { LucidPgHotPath, quote } from './lucid-pg-hot-path.js';
+import { LucidRawPath } from './lucid-raw-path.js';
 import {
   createDurableTables,
   DURABLE_SCHEMA_META_TABLE,
@@ -200,6 +205,11 @@ export class LucidStateStore implements StateStore {
     });
   }
 
+  /** The constant-SQL path on SQLite and MySQL (see `lucid-raw-path.ts`); `undefined` elsewhere. */
+  private raw(): LucidRawPath | undefined {
+    return LucidRawPath.for(this.client());
+  }
+
   /**
    * The hot reads with explicit column lists: each table's base columns plus the later-wave ones it
    * has, probed once (an older schema without them keeps working) and again after this store's own
@@ -304,8 +314,8 @@ export class LucidStateStore implements StateStore {
    */
   async createRun(run: WorkflowRun): Promise<void> {
     if (normalizeAttributeRows(run.id, run.searchAttributes).length === 0) {
-      // Nothing to index: the insert, then clear any attribute rows a deleted run of this id left,
-      // as two statements. The insert goes first, so a run that already exists keeps its rows.
+      // Nothing to index: the insert alone. Every delete of a run deletes its attribute rows with it
+      // (and the 2.0 migration removes the orphans 1.x could leave), so a new run has none to clear.
       const hot = this.hot();
       if (hot) {
         const row = runToRow(run) as unknown as Record<string, unknown>;
@@ -315,14 +325,11 @@ export class LucidStateStore implements StateStore {
           keys.map((k) => row[k]),
         );
         if (inserted.length === 0) throw new RunAlreadyExistsError(run.id);
-        await hot.run(this.sql.deleteAttributes, [run.id]);
         return;
       }
-      const client = this.client();
-      if (!(await insertIfAbsent(client, this.t.runs, runToRow(run), ['id']))) {
+      if (!(await insertIfAbsent(this.client(), this.t.runs, runToRow(run), ['id']))) {
         throw new RunAlreadyExistsError(run.id);
       }
-      await client.from(this.t.attributes).where('run_id', run.id).delete();
       return;
     }
     await this.client().transaction(async (trx) => {
@@ -416,6 +423,132 @@ export class LucidStateStore implements StateStore {
       }
       return applied;
     });
+  }
+
+  async settleTurn(
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle> {
+    const waitSeqs = [...new Set(opts.waitSeqs ?? [])];
+    // A terminal settle of a run that may hold a singleton slot reads its tags first (see
+    // `releaseSlot`), and new search attributes rewrite their rows: both need a transaction, so the
+    // outcome and the release stay two steps there.
+    if (
+      (settlesTerminally(patch) && !('tags' in patch) && opts.slotFree !== true) ||
+      'searchAttributes' in patch
+    ) {
+      const applied = await this.updateRunIf(runId, expectedStatuses, patch);
+      if (!applied) return { applied, released: false, settledSeqs: [] };
+      const released =
+        opts.release === 'always'
+          ? (await this.releaseRunLock(runId, owner), true)
+          : await this.releaseRunLockUnlessWakeRequested(runId, owner);
+      return { applied, released, settledSeqs: await this.settledAmong(runId, waitSeqs) };
+    }
+    // A terminal settle that names its tags drops the admission marker from them, as `releaseSlot`.
+    const released =
+      settlesTerminally(patch) && patch.tags !== undefined
+        ? withoutAdmission(patch.tags)
+        : undefined;
+    const row = runPatchToRow(released ? { ...patch, tags: released } : patch) as Record<
+      string,
+      unknown
+    >;
+    const keys = Object.keys(row);
+    const unlessWake = opts.release === 'unlessWakeRequested';
+    const client = this.client();
+    const dialect = client.dialect.name;
+    if (dialect === 'mysql') {
+      // No RETURNING: the outcome and the release in one UPDATE (assignments run left to right in
+      // MySQL, so `locked_until` is computed before `locked_by` changes), then one read of what a
+      // suspend needs back. A terminal settle needs nothing back.
+      const keep = unlessWake ? ' and `wake_requested_at` is null' : '';
+      const set = keys.map((k) => `\`${k}\` = ?`).join(', ');
+      const statuses = expectedStatuses.map(() => '?').join(', ');
+      const raw = this.raw();
+      const exec = async (sql: string, values: unknown[]) =>
+        raw
+          ? raw.run(sql, values)
+          : await client.rawQuery(sql, values as never).then((r: unknown) => {
+              const [res] = r as [unknown];
+              return Array.isArray(res)
+                ? { rows: res as Record<string, unknown>[], count: res.length }
+                : { rows: [], count: Number((res as { affectedRows?: number }).affectedRows ?? 0) };
+            });
+      const result = await exec(
+        `update ${mysqlTable(this.schema, DURABLE_TABLES.runs)} set ${set}${keys.length ? ', ' : ''}\`locked_until\` = case when \`locked_by\` = ?${keep} then null else \`locked_until\` end, \`locked_by\` = case when \`locked_by\` = ?${keep} then null else \`locked_by\` end where \`id\` = ? and \`status\` in (${statuses})`,
+        [...keys.map((k) => row[k]), owner, owner, runId, ...expectedStatuses],
+      );
+      const applied = result.count > 0;
+      if (!applied) return { applied, released: false, settledSeqs: [] };
+      if (!unlessWake && waitSeqs.length === 0) return { applied, released: true, settledSeqs: [] };
+      const read = await exec(
+        `select \`locked_by\` as locked_by${waitSeqs.length ? `, (select group_concat(c.\`seq\`) from ${mysqlTable(this.schema, DURABLE_TABLES.checkpoints)} as c where c.\`run_id\` = r.\`id\` and c.\`seq\` in (${waitSeqs.map(() => '?').join(', ')}) and c.\`status\` in ('completed', 'failed')) as settled` : ''} from ${mysqlTable(this.schema, DURABLE_TABLES.runs)} as r where r.\`id\` = ?`,
+        [...waitSeqs, runId],
+      );
+      const got = read.rows[0] as { locked_by: string | null; settled?: string | null } | undefined;
+      return {
+        applied,
+        released: got?.locked_by !== owner,
+        settledSeqs: parseSeqList(got?.settled),
+      };
+    }
+    // Postgres and SQLite: one UPDATE … RETURNING. Every SET expression reads the row as it was, and
+    // the settled-seq subquery runs in the same statement, after the row is written.
+    const pg = dialect === 'postgres';
+    const keepPg = unlessWake ? ' and "wake_requested_at" is null' : '';
+    const set = keys.map((k) => `${quote(k)} = ?`).join(', ');
+    const statusList = pg ? '= any(?)' : `in (${expectedStatuses.map(() => '?').join(', ')})`;
+    const seqList = pg ? '= any(?)' : `in (${waitSeqs.map(() => '?').join(', ')})`;
+    const settledSql = waitSeqs.length
+      ? pg
+        ? `, (select coalesce(array_agg(c."seq"), '{}') from ${quotedTable(this.schema, DURABLE_TABLES.checkpoints)} as c where c."run_id" = ? and c."seq" ${seqList} and c."status" in ('completed', 'failed')) as "settled"`
+        : `, (select group_concat(c."seq") from ${quotedTable(this.schema, DURABLE_TABLES.checkpoints)} as c where c."run_id" = ? and c."seq" ${seqList} and c."status" in ('completed', 'failed')) as "settled"`
+      : '';
+    const sql = `update ${quotedTable(this.schema, DURABLE_TABLES.runs)} set ${set}${keys.length ? ', ' : ''}"locked_by" = case when "locked_by" = ?${keepPg} then null else "locked_by" end, "locked_until" = case when "locked_by" = ?${keepPg} then null else "locked_until" end where "id" = ? and "status" ${statusList} returning ("locked_by" is null or "locked_by" <> ?) as "released", ("wake_requested_at" is not null) as "woken"${settledSql}`;
+    const bindings: unknown[] = [
+      ...keys.map((k) => row[k]),
+      owner,
+      owner,
+      runId,
+      ...(pg ? [expectedStatuses] : expectedStatuses),
+      owner,
+      ...(waitSeqs.length ? [runId, ...(pg ? [waitSeqs] : waitSeqs)] : []),
+    ];
+    const hot = pg ? this.hot() : undefined;
+    const raw = pg ? undefined : this.raw();
+    const rows = hot
+      ? await hot.rows(sql, bindings)
+      : raw
+        ? await raw.rows(sql, bindings)
+        : ((await client.rawQuery(sql, bindings as never)) as unknown as
+            | Record<string, unknown>[]
+            | { rows: Record<string, unknown>[] });
+    const list = Array.isArray(rows) ? rows : rows.rows;
+    const got = list[0];
+    if (!got) return { applied: false, released: false, settledSeqs: [] };
+    const truthy = (v: unknown) => v === true || v === 1 || v === '1';
+    return {
+      applied: true,
+      released: truthy(got.released),
+      settledSeqs: parseSeqList(got.settled),
+      woken: truthy(got.woken),
+    };
+  }
+
+  /** The seqs among `seqs` of `runId` whose checkpoint is settled (`completed` or `failed`). */
+  private async settledAmong(runId: string, seqs: number[]): Promise<number[]> {
+    if (seqs.length === 0) return [];
+    const rows = (await this.client()
+      .from(this.t.checkpoints)
+      .where('run_id', runId)
+      .whereIn('seq', seqs)
+      .whereIn('status', ['completed', 'failed'])
+      .select('seq')) as Array<{ seq: number | string }>;
+    return rows.map((r) => Number(r.seq));
   }
 
   /**
@@ -925,7 +1058,27 @@ export class LucidStateStore implements StateStore {
    * transaction cost `BEGIN + SELECT + write + COMMIT` — four round trips — per save.
    */
   private async upsertCheckpoint(client: Client, checkpoint: StepCheckpoint): Promise<void> {
-    const row = checkpointToRow(checkpoint);
+    const row = checkpointToRow(checkpoint) as unknown as Record<string, unknown>;
+    // The step's write, every step: constant SQL on every dialect outside a transaction.
+    if (!client.isTransaction) {
+      const keys = Object.keys(row);
+      const hot = this.hot();
+      if (hot) {
+        await hot.run(
+          upsertCheckpointSql('pg', this.schema, keys),
+          keys.map((k) => row[k]),
+        );
+        return;
+      }
+      const raw = this.raw();
+      if (raw) {
+        await raw.run(
+          upsertCheckpointSql(raw.dialect, this.schema, keys),
+          keys.map((k) => row[k]),
+        );
+        return;
+      }
+    }
     await client
       .insertQuery()
       .table(this.t.checkpoints)
@@ -1104,48 +1257,215 @@ export class LucidStateStore implements StateStore {
     return rowsAffected(affected) === 1;
   }
 
-  async tryLockRunAndGet(
+  async beginTurn(
     runId: string,
     owner: string,
     leaseUntilMs: number,
     nowMs: number,
-  ): Promise<WorkflowRun | null> {
+    opts: BeginTurnOptions = {},
+  ): Promise<TurnStart | null> {
+    const namespaces = this.turnNamespaces(opts.namespaces);
     const hot = this.hot();
     if (hot) {
-      const sql = await this.hotReads(hot);
-      const rows =
-        this.scopeNamespace === undefined
-          ? await hot.rows(sql.lockAndGet, [owner, leaseUntilMs, runId, nowMs])
-          : await hot.rows(sql.lockAndGetScoped, [
-              owner,
-              leaseUntilMs,
-              runId,
-              nowMs,
-              namespaceFilterValues(this.scopeNamespace),
-            ]);
-      return rows[0] ? rowToRun(rows[0] as unknown as RunRow) : null;
+      // One statement: the lease's compare-and-set, the start, and the history read (see
+      // `beginTurnSql`). The history subqueries see the statement's snapshot, taken before the lease;
+      // any write committed after it either finds the lease held (and stamps a wake request the turn's
+      // release sees) or is not this run's to make.
+      const rows = await hot.rows(this.sql.beginTurn(namespaces !== undefined), [
+        runId,
+        owner,
+        leaseUntilMs,
+        [...(opts.startWorkflows ?? [])],
+        [...(opts.startWorkflows ?? [])],
+        nowMs,
+        nowMs,
+        [...(opts.skipStatuses ?? [])],
+        ...(namespaces !== undefined ? [namespaces] : []),
+        opts.history === true,
+        opts.history === true,
+      ]);
+      const row = rows[0];
+      if (!row) return null;
+      return turnStartFromRow(row, opts.history === true);
     }
-    const client = this.client();
-    if (client.dialect.name === 'postgres') {
-      // One statement: the lease's compare-and-set and the read of the row it locked. The scope
-      // fence sits in the WHERE clause, so a run outside it is neither locked nor read.
-      const rows = (await this.fenced(
-        client
-          .from(this.t.runs)
-          .where('id', runId)
-          .andWhere((q) => {
-            q.whereNull('locked_until').orWhere('locked_until', '<=', nowMs);
-          }),
-      )
-        .update({ locked_by: owner, locked_until: leaseUntilMs })
-        .returning('*')) as RunRow[];
-      return rows[0] ? rowToRun(rows[0]) : null;
-    }
+    const raw = this.raw();
+    if (raw?.dialect === 'sqlite')
+      return this.beginTurnSqlite(raw, runId, owner, leaseUntilMs, nowMs, opts, namespaces);
+    if (raw?.dialect === 'mysql')
+      return this.beginTurnMysql(raw, runId, owner, leaseUntilMs, nowMs, opts, namespaces);
+    // Other drivers: the same steps as separate statements, each atomic on its own. The lease is
+    // taken first, so everything read after it is read under it.
     if (!(await this.tryLockRun(runId, owner, leaseUntilMs, nowMs))) return null;
     const run = await this.getRun(runId);
-    // Outside the store's read scope: give the lease back.
-    if (!run) await this.releaseRunLock(runId, owner);
-    return run;
+    if (
+      !run ||
+      opts.skipStatuses?.includes(run.status) ||
+      (namespaces !== undefined && !namespaces.includes(run.namespace ?? 'default'))
+    ) {
+      await this.releaseRunLock(runId, owner);
+      return null;
+    }
+    let started = false;
+    if (
+      run.status === 'pending' &&
+      opts.startWorkflows?.includes(turnStartKey(run.workflow, run.workflowVersion))
+    ) {
+      const updatedAt = new Date(nowMs);
+      started = await this.updateRunIf(runId, ['pending'], { status: 'running', updatedAt });
+      if (started) {
+        run.status = 'running';
+        run.updatedAt = updatedAt;
+      } else {
+        const current = await this.getRun(runId);
+        if (!current) return null;
+        Object.assign(run, current);
+      }
+    }
+    if (opts.history !== true) return { run, started };
+    const history = await this.listCheckpointsForReplay(runId);
+    const waiter = (await this.client()
+      .from(this.t.signalWaiters)
+      .where('run_id', runId)
+      .max('seq as seq')
+      .first()) as { seq: number | string | null } | null;
+    let frontier = waiter?.seq == null ? -1 : Number(waiter.seq);
+    for (const cp of history) if (cp.seq > frontier) frontier = cp.seq;
+    return { run, started, history, frontier };
+  }
+
+  /**
+   * {@link beginTurn} on SQLite: one `BEGIN IMMEDIATE` transaction, run synchronously on one
+   * connection (one commit): read the status, take the lease and start the run with one `UPDATE …
+   * RETURNING`, then read the history and the frontier.
+   */
+  private beginTurnSqlite(
+    raw: LucidRawPath,
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts: BeginTurnOptions,
+    namespaces: string[] | undefined,
+  ): Promise<TurnStart | null> {
+    const runs = quotedTable(this.schema, DURABLE_TABLES.runs);
+    const checkpoints = quotedTable(this.schema, DURABLE_TABLES.checkpoints);
+    const waiters = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
+    const start = [...(opts.startWorkflows ?? [])];
+    const skip = [...(opts.skipStatuses ?? [])];
+    const list = (xs: unknown[]) => xs.map(() => '?').join(', ');
+    const startCase = start.length
+      ? `"status" = 'pending' and ("workflow" || char(31) || "workflow_version") in (${list(start)})`
+      : '0';
+    const cols = RUN_ALL_COLUMNS.map(quote).join(', ');
+    const update = `update ${runs} set "locked_by" = ?, "locked_until" = ?, "updated_at" = case when ${startCase} then ? else "updated_at" end, "status" = case when ${startCase} then 'running' else "status" end where "id" = ? and ("locked_until" is null or "locked_until" <= ?)${skip.length ? ` and "status" not in (${list(skip)})` : ''}${namespaces !== undefined ? ` and coalesce("namespace", 'default') in (${list(namespaces)})` : ''} returning ${cols}`;
+    const history = `select ${CHECKPOINT_LIST}, case when "status" = 'completed' then null else "input" end as "input", "transport" from ${checkpoints} where "run_id" = ? order by "seq" asc`;
+    const frontier = `select max("seq") as "seq" from ${waiters} where "run_id" = ?`;
+    return raw.sqliteTransaction((exec) => {
+      const before = exec(`select "status" from ${runs} where "id" = ?`, [runId]) as Record<
+        string,
+        unknown
+      >[];
+      const rows = exec(update, [
+        owner,
+        leaseUntilMs,
+        ...start,
+        nowMs,
+        ...start,
+        runId,
+        nowMs,
+        ...skip,
+        ...(namespaces ?? []),
+      ]) as Record<string, unknown>[];
+      const row = rows[0];
+      if (!row) return null;
+      const run = rowToRun(row as unknown as RunRow);
+      const started = before[0]?.status === 'pending' && run.status === 'running';
+      if (opts.history !== true) return { run, started };
+      const cps = (exec(history, [runId]) as unknown as CheckpointRow[]).map(rowToCheckpoint);
+      const waiter = (exec(frontier, [runId]) as Record<string, unknown>[])[0]?.seq;
+      let max = waiter == null ? -1 : Number(waiter);
+      for (const cp of cps) if (cp.seq > max) max = cp.seq;
+      return { run, started, history: cps, frontier: max };
+    });
+  }
+
+  /**
+   * {@link beginTurn} on MySQL (no `RETURNING`): the lease's compare-and-set as one `UPDATE`, then one
+   * `SELECT` of the run with its history (`JSON_ARRAYAGG`) and frontier.
+   */
+  private async beginTurnMysql(
+    raw: LucidRawPath,
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts: BeginTurnOptions,
+    namespaces: string[] | undefined,
+  ): Promise<TurnStart | null> {
+    const q = (k: string) => `\`${k}\``;
+    const runs = mysqlTable(this.schema, DURABLE_TABLES.runs);
+    const checkpoints = mysqlTable(this.schema, DURABLE_TABLES.checkpoints);
+    const waiters = mysqlTable(this.schema, DURABLE_TABLES.signalWaiters);
+    const skip = [...(opts.skipStatuses ?? [])];
+    const start = [...(opts.startWorkflows ?? [])];
+    const list = (xs: unknown[]) => xs.map(() => '?').join(', ');
+    // MySQL runs a single-table UPDATE's assignments left to right, each seeing the ones before it:
+    // whether this write starts the run is computed first, from the status as it was, and handed back
+    // through `LAST_INSERT_ID(expr)` (the OK packet's insert id) — no RETURNING needed.
+    const startCase = start.length
+      ? `\`status\` = 'pending' and concat(\`workflow\`, char(31), \`workflow_version\`) in (${list(start)})`
+      : 'false';
+    const locked = await raw.run(
+      `update ${runs} set \`locked_until\` = if(last_insert_id(case when ${startCase} then 1 else 0 end) >= 0, ?, ?), \`locked_by\` = ?, \`updated_at\` = case when ${startCase} then ? else \`updated_at\` end, \`status\` = case when ${startCase} then 'running' else \`status\` end where \`id\` = ? and (\`locked_until\` is null or \`locked_until\` <= ?)${skip.length ? ` and \`status\` not in (${list(skip)})` : ''}${namespaces !== undefined ? ` and coalesce(\`namespace\`, 'default') in (${list(namespaces)})` : ''}`,
+      [
+        ...start,
+        leaseUntilMs,
+        leaseUntilMs,
+        owner,
+        ...start,
+        nowMs,
+        ...start,
+        runId,
+        nowMs,
+        ...skip,
+        ...(namespaces ?? []),
+      ],
+    );
+    if (locked.count === 0) return null;
+    const started = Number(locked.insertId ?? 0) === 1;
+    const cols = RUN_ALL_COLUMNS.map((c) => `r.${q(c)}`).join(', ');
+    const historyObject = [...CHECKPOINT_COLUMNS_BUT_INPUT, 'transport']
+      .map((c) => `'${c}', c.${q(c)}`)
+      .concat([`'input', case when c.\`status\` = 'completed' then null else c.\`input\` end`])
+      .join(', ');
+    const history =
+      opts.history === true
+        ? `, (select json_arrayagg(json_object(${historyObject})) from ${checkpoints} as c where c.\`run_id\` = r.\`id\`) as history, (select max(w.\`seq\`) from ${waiters} as w where w.\`run_id\` = r.\`id\`) as waiter_seq`
+        : '';
+    const rows = await raw.rows(`select ${cols}${history} from ${runs} as r where r.\`id\` = ?`, [
+      runId,
+    ]);
+    const row = rows[0];
+    if (!row) return null;
+    const run = rowToRun(row as unknown as RunRow);
+    if (opts.history !== true) return { run, started };
+    const rawHistory = row.history;
+    const parsed = (
+      typeof rawHistory === 'string' ? JSON.parse(rawHistory) : (rawHistory ?? [])
+    ) as CheckpointRow[];
+    const cps = parsed.map(rowToCheckpoint).sort((a, b) => a.seq - b.seq);
+    let frontier = row.waiter_seq == null ? -1 : Number(row.waiter_seq);
+    for (const cp of cps) if (cp.seq > frontier) frontier = cp.seq;
+    return { run, started, history: cps, frontier };
+  }
+
+  /** The namespace filter of a turn: the caller's, narrowed to the store's read scope. */
+  private turnNamespaces(namespaces: readonly string[] | undefined): string[] | undefined {
+    const scoped =
+      this.scopeNamespace === undefined ? undefined : namespaceFilterValues(this.scopeNamespace);
+    if (namespaces === undefined) return scoped;
+    if (scoped === undefined) return [...namespaces];
+    return namespaces.filter((n) => scoped.includes(n));
   }
 
   async releaseRunLock(runId: string, owner?: string): Promise<void> {
@@ -2287,6 +2607,8 @@ interface HotStatements {
   insertCheckpointIfAbsent(keys: string[]): string;
   /** `UPDATE` of one run's columns `keys`, with a status predicate when `conditional`. */
   updateRun(keys: string[], conditional: boolean): string;
+  /** {@link LucidStateStore.beginTurn}'s one statement, with a namespace filter when `scoped`. */
+  beginTurn(scoped: boolean): string;
 }
 
 /** A quoted, schema-qualified table name for raw SQL: `"schema"."table"`, or `"table"`. */
@@ -2295,6 +2617,48 @@ function quotedTable(schema: string | undefined, table: string): string {
 }
 
 const hotStatementsBySchema = new Map<string, HotStatements>();
+
+/** Every runs column of the 2.0 schema, quoted, as `beginTurn` returns them. */
+const RUN_ALL_COLUMNS = [...RUN_BASE_COLUMNS, ...RUN_OPTIONAL_COLUMNS];
+/** Every checkpoints column a replay reads, as `json_build_object` arguments over alias `c`. */
+const HISTORY_OBJECT = [...CHECKPOINT_COLUMNS_BUT_INPUT, 'transport']
+  .map((col) => `'${col}', c.${quote(col)}`)
+  .concat([`'input', case when c."status" = 'completed' then null else c."input" end`])
+  .join(', ');
+
+/**
+ * {@link LucidStateStore.beginTurn} on Postgres, one statement. `prev` reads the run's status under a
+ * row lock, so the `UPDATE` (the lease's compare-and-set, and `pending` → `running` when asked) knows
+ * whether it started the run; the history and frontier are subqueries of the `RETURNING`, only
+ * evaluated when asked for. Placeholders: run id, owner, lease until, start keys, start keys, now
+ * (updated_at), now (lease check), skipped statuses, [namespaces], history?, history?.
+ */
+function beginTurnSql(runs: string, checkpoints: string, waiters: string, scoped: boolean): string {
+  const cols = RUN_ALL_COLUMNS.map((c) => `r.${quote(c)}`).join(', ');
+  return `with prev as (select "id", "status" from ${runs} where "id" = ? for update)
+update ${runs} as r set "locked_by" = ?, "locked_until" = ?,
+  "status" = case when r."status" = 'pending' and (r."workflow" || chr(31) || r."workflow_version") = any(?::text[]) then 'running' else r."status" end,
+  "updated_at" = case when r."status" = 'pending' and (r."workflow" || chr(31) || r."workflow_version") = any(?::text[]) then ?::bigint else r."updated_at" end
+from prev
+where r."id" = prev."id" and (r."locked_until" is null or r."locked_until" <= ?)
+  and not (r."status" = any(?::text[]))${scoped ? ` and coalesce(r."namespace", 'default') = any(?::text[])` : ''}
+returning ${cols}, prev."status" as "prev_status",
+  case when ?::boolean then (select coalesce(json_agg(json_build_object(${HISTORY_OBJECT}) order by c."seq"), '[]'::json) from ${checkpoints} as c where c."run_id" = r."id") end as "history",
+  case when ?::boolean then greatest(
+    (select max(c."seq") from ${checkpoints} as c where c."run_id" = r."id"),
+    (select max(w."seq") from ${waiters} as w where w."run_id" = r."id")) end as "frontier"`;
+}
+
+/** {@link TurnStart} from {@link beginTurnSql}'s row. */
+function turnStartFromRow(row: Record<string, unknown>, withHistory: boolean): TurnStart {
+  const run = rowToRun(row as unknown as RunRow);
+  const started = row.prev_status === 'pending' && run.status === 'running';
+  if (!withHistory) return { run, started };
+  const raw = row.history;
+  const list = (typeof raw === 'string' ? JSON.parse(raw) : (raw ?? [])) as CheckpointRow[];
+  const frontier = row.frontier == null ? -1 : Number(row.frontier);
+  return { run, started, history: list.map(rowToCheckpoint), frontier };
+}
 
 /** {@link HotStatements} for `schema` (the connection's current schema when unset). */
 function hotStatements(schema: string | undefined): HotStatements {
@@ -2306,6 +2670,7 @@ function hotStatements(schema: string | undefined): HotStatements {
   const ATTRIBUTES_T = quotedTable(schema, DURABLE_TABLES.attributes);
   const SIGNALS_T = quotedTable(schema, DURABLE_TABLES.bufferedSignals);
   const EVENTS_T = quotedTable(schema, DURABLE_TABLES.bufferedEvents);
+  const WAITERS_T = quotedTable(schema, DURABLE_TABLES.signalWaiters);
   /** Statements whose column list is the row's own keys, built once per key set. */
   const shaped = new Map<string, string>();
   const shapedSql = (key: string, build: () => string): string => {
@@ -2368,6 +2733,10 @@ function hotStatements(schema: string | undefined): HotStatements {
         `insert-if-absent:${keys.join(',')}`,
         () =>
           `${insertSql(CHECKPOINTS_T, keys)} on conflict ("run_id", "seq") do nothing returning "seq"`,
+      ),
+    beginTurn: (scoped) =>
+      shapedSql(`begin-turn:${scoped}`, () =>
+        beginTurnSql(RUNS_T, CHECKPOINTS_T, WAITERS_T, scoped),
       ),
     updateRun: (keys, conditional) =>
       shapedSql(`update-run:${conditional}:${keys.join(',')}`, () => {
@@ -2542,6 +2911,49 @@ async function lockPendingCheckpoints(
 function locksRows(client: Client): boolean {
   const name = client.dialect.name;
   return name === 'postgres' || name === 'mysql';
+}
+
+const upsertTexts = new Map<string, string>();
+/**
+ * The checkpoint upsert (insert, or overwrite every written column of the row at `(run_id, seq)`) as
+ * constant SQL for `dialect`, over the columns `keys`: `ON CONFLICT … DO UPDATE` on Postgres and
+ * SQLite, `ON DUPLICATE KEY UPDATE … VALUES()` on MySQL (and MariaDB).
+ */
+function upsertCheckpointSql(
+  dialect: 'pg' | 'sqlite' | 'mysql',
+  schema: string | undefined,
+  keys: string[],
+): string {
+  const cacheKey = `${dialect}\n${schema ?? ''}\n${keys.join(',')}`;
+  let text = upsertTexts.get(cacheKey);
+  if (text !== undefined) return text;
+  const merged = keys.filter((k) => k !== 'run_id' && k !== 'seq');
+  if (dialect === 'mysql') {
+    const q = (k: string) => `\`${k}\``;
+    text = `insert into ${mysqlTable(schema, DURABLE_TABLES.checkpoints)} (${keys.map(q).join(', ')}) values (${keys.map(() => '?').join(', ')}) on duplicate key update ${merged.map((k) => `${q(k)} = values(${q(k)})`).join(', ')}`;
+  } else {
+    text = `insert into ${quotedTable(schema, DURABLE_TABLES.checkpoints)} (${keys.map(quote).join(', ')}) values (${keys.map(() => '?').join(', ')}) on conflict ("run_id", "seq") do update set ${merged.map((k) => `${quote(k)} = excluded.${quote(k)}`).join(', ')}`;
+  }
+  upsertTexts.set(cacheKey, text);
+  return text;
+}
+
+/** A MySQL backquoted, schema-qualified table name: `` `schema`.`table` ``, or `` `table` ``. */
+function mysqlTable(schema: string | undefined, table: string): string {
+  const q = (name: string) => `\`${name.replace(/`/g, '``')}\``;
+  return schema ? `${q(schema)}.${q(table)}` : q(table);
+}
+
+/** Seqs read back as a Postgres `int[]`, a `group_concat` string (`"1,2"`), or nothing. */
+function parseSeqList(value: unknown): number[] {
+  if (value == null) return [];
+  if (Array.isArray(value)) return value.map(Number);
+  const text = String(value);
+  if (text === '' || text === '{}') return [];
+  return text
+    .replace(/[{}]/g, '')
+    .split(',')
+    .map((v) => Number(v.trim()));
 }
 
 /** Knex `.update()` / `.delete()` return the affected row count as a number across dialects. */

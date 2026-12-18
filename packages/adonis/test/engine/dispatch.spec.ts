@@ -11,8 +11,9 @@ describe('engine.start dispatches (does not run inline)', () => {
 
     const started = await engine.start('greet', { n: 'ada' }, 'r1');
     expect(started).toEqual({ runId: 'r1', status: 'pending' });
-    // Not executed inline: the body runs on a later microtask, so it's still pending right now.
-    expect((await store.getRun('r1'))?.status).toBe('pending');
+    // Not executed inline: the body runs on a later microtask, so it has not finished right now (the
+    // dispatcher's turn may already have started it: `beginTurn` flips it to `running`).
+    expect(['pending', 'running']).toContain((await store.getRun('r1'))?.status);
 
     const settled = await engine.waitForRun('r1');
     expect(settled.status).toBe('completed');

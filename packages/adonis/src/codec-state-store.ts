@@ -1,4 +1,5 @@
 import type {
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointQuery,
   CheckpointStat,
@@ -13,11 +14,14 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  TurnSettle,
+  TurnStart,
   WorkflowRun,
 } from './interfaces.js';
 import { scanRunValueFacets } from './run-value-facets.js';
@@ -128,13 +132,6 @@ export class CodecStateStore implements StateStore {
     nowMs: number,
     namespace?: string,
   ) => Promise<WorkflowRun[]>;
-  /** Decodes the run read. Bound only when the inner store has it. */
-  readonly tryLockRunAndGet?: (
-    runId: string,
-    owner: string,
-    leaseUntilMs: number,
-    nowMs: number,
-  ) => Promise<WorkflowRun | null>;
   /** Forwarded verbatim — a timer carries no payload. Bound only when the inner store has it, so the
    *  engine's {@link updateRunIf} fallback still applies through the wrapper. */
   readonly pullRunWakesIn?: (runIds: string[], wakeAt: number) => Promise<void>;
@@ -284,11 +281,6 @@ export class CodecStateStore implements StateStore {
         (await claim.call(inner, limit, owner, leaseUntilMs, nowMs, namespace)).map(
           (run) => this.decRun(run) as WorkflowRun,
         );
-    }
-    const lockAndGet = inner.tryLockRunAndGet;
-    if (lockAndGet) {
-      this.tryLockRunAndGet = async (runId, owner, leaseUntilMs, nowMs) =>
-        this.decRun(await lockAndGet.call(inner, runId, owner, leaseUntilMs, nowMs));
     }
     const pullWakesIn = inner.pullRunWakesIn;
     if (pullWakesIn) {
@@ -469,6 +461,19 @@ export class CodecStateStore implements StateStore {
     if ('output' in patch) next.output = this.enc(patch.output);
     return this.inner.updateRun(runId, next);
   }
+  settleTurn(
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle> {
+    const next = { ...patch };
+    if ('input' in patch) next.input = this.enc(patch.input);
+    if ('output' in patch) next.output = this.enc(patch.output);
+    return this.inner.settleTurn(runId, owner, expectedStatuses, next, opts);
+  }
+
   updateRunIf(
     runId: string,
     expectedStatuses: RunStatus[],
@@ -549,6 +554,22 @@ export class CodecStateStore implements StateStore {
       .slice(0, limit)
       .map((r) => this.decRun(r));
   }
+  async beginTurn(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ): Promise<TurnStart | null> {
+    const turn = await this.inner.beginTurn(runId, owner, leaseUntilMs, nowMs, opts);
+    if (!turn) return null;
+    return {
+      ...turn,
+      run: this.decRun(turn.run),
+      ...(turn.history ? { history: turn.history.map((cp) => this.decCp(cp)) } : {}),
+    };
+  }
+
   tryLockRun(runId: string, owner: string, leaseUntilMs: number, nowMs: number): Promise<boolean> {
     return this.inner.tryLockRun(runId, owner, leaseUntilMs, nowMs);
   }

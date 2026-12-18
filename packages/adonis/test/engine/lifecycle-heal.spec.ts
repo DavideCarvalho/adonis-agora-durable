@@ -46,6 +46,14 @@ function terminalTags(store: InMemoryStateStore, runId: string): string[][] {
     }
     return updateRunIf(id, statuses, patch);
   };
+  // A turn's terminal write goes through `settleTurn` (2.0).
+  const settleTurn = store.settleTurn.bind(store);
+  store.settleTurn = async (id, owner, statuses, patch, opts) => {
+    if (id === runId && (patch.status === 'completed' || patch.status === 'failed')) {
+      seen.push([...(patch.tags ?? [])]);
+    }
+    return settleTurn(id, owner, statuses, patch, opts);
+  };
   return seen;
 }
 

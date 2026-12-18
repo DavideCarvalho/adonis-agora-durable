@@ -47,7 +47,7 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
         expect(store.deleteBufferedSignals).toBeTypeOf('function');
         expect(store.settleResultsIfPending).toBeTypeOf('function');
         expect(store.insertCheckpointIfAbsent).toBeTypeOf('function');
-        expect(store.tryLockRunAndGet).toBeTypeOf('function');
+        expect(store.beginTurn).toBeTypeOf('function');
       } finally {
         await db.manager.closeAll();
       }

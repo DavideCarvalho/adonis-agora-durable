@@ -41,7 +41,12 @@ describe('engine.schedules', () => {
 
     const run = await store.getRun(fired[0] as string);
     expect(run?.input).toEqual({ n: 1 });
-    expect(run?.tags).toEqual(['tenant:a', 'schedule:pulse']);
+    // The engine's own `durable:` tags aside: the fired run may already have settled (a 2.0 turn
+    // starts sooner), and a settled run can carry a lifecycle marker until its publish resolves it.
+    expect(run?.tags?.filter((t) => !t.startsWith('durable:'))).toEqual([
+      'tenant:a',
+      'schedule:pulse',
+    ]);
     const s = await engine.schedules.get('pulse');
     expect(s?.nextFireAt?.getTime()).toBe(T0 + 30 * MIN);
     expect(s?.lastRunId).toBe(fired[0]);

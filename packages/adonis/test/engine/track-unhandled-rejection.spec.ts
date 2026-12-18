@@ -10,7 +10,8 @@ describe('in-flight tracking never creates an unhandled rejection', () => {
     const engine = new WorkflowEngine({ store, runDispatcher: { dispatch: () => {} } });
     engine.register('job', '1', async () => 'done');
     await engine.start('job', {}, 'run');
-    vi.spyOn(store, 'listCheckpoints').mockRejectedValue(outage);
+    // The turn's history comes with its lease (`beginTurn`): the outage hits the turn's terminal write.
+    vi.spyOn(store, 'settleTurn').mockRejectedValue(outage);
     const unhandled = vi.fn();
     process.on('unhandledRejection', unhandled);
     try {
