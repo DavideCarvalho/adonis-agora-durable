@@ -153,7 +153,7 @@ unchanged in 2.0.
 | --- | --- | --- | --- |
 | pg | 13.8 | 5.38 | 3.46 |
 | sqlite | 13.8* | 9.7 | 8.4 |
-| mysql | 13.9 | 7.28 | 7.28 (no probe on MySQL: no `RETURNING`) |
+| mysql | 13.9 | 7.28 | 5.30 (the probe is one `SELECT` after the terminal `UPDATE`; no `RETURNING`) |
 
 \* SQLite counts include the `BEGIN`/`COMMIT` of the one transaction per `beginTurn`.
 

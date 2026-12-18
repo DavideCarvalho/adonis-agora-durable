@@ -167,7 +167,7 @@ interleaved rounds per build, pinned to the same 4 CPUs as the database containe
 | 10 local steps, engine CPU / workflow | 6.4 → 2.7 ms | 7.8 → 3.7 ms | 5.6 → 1.8 ms |
 | 10 local steps, one at a time: p50 latency | 42 → 18 ms | 112 → 52 ms | 4.4 → 1.0 ms |
 | step-to-step gap p50 (one at a time) | 3.1 → 1.2 ms | 8.8 → 3.8 ms | 0.27 → 0.03 ms |
-| empty run, statements | 13.8 → 3.5 | 13.9 → 7.3 | 13.8 → 8.4 |
+| empty run, statements | 13.8 → 3.5 | 13.9 → 5.3 | 13.8 → 8.4 |
 | 3 × `ctx.child`, statements | 97.8 → 54.0 | 101 → 67.3 | 101 → 88.3 |
 | dispatched `ctx.step` (BullMQ, 4 workers): SQL / step | 8.97 → 5.24 | – | – |
 

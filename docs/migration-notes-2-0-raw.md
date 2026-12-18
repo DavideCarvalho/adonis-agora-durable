@@ -25,9 +25,9 @@ Nothing here is released or versioned.
   `completed`/`failed`, read after the release in the same step. A terminal settle drops the
   singleton admission markers from tags (like `updateRunIf`); `opts.slotFree: true` lets the store
   skip reading the tags first. Optional `opts.waiterProbe: { token, prefix }` asks the store to
-  report, from the same write, whether a signal waiter exists on `token` / under `prefix`
-  (`TurnSettle.waiters`); a store may leave it `undefined` (MySQL does), and the engine then looks
-  the waiters up as in 1.x.
+  report whether a signal waiter exists on `token` / under `prefix` (`TurnSettle.waiters`): in the
+  same statement on Postgres/SQLite, with one `SELECT` after the terminal `UPDATE` on MySQL. A store
+  may leave it `undefined`, and the engine then looks the waiters up as in 1.x.
 - **Removed: `tryLockRunAndGet`** (optional in 1.x). Replaced by `beginTurn`.
 - `listCheckpointsForReplay` stays optional, but the engine only uses it on the rare path where a
   turn must re-read its history after clearing a wake request; the history normally comes from
@@ -84,7 +84,7 @@ Nothing here is released or versioned.
 - A run whose terminal write left its lifecycle owed set unresolved (no fleet read yet) is always
   resolved by its live publish. (Fix for a race that faster turns exposed.)
 - After a terminal settle, the parent-delivery take (`child:<id>`) and the `ctx.waitForRun` listing
-  are skipped when the terminal write's waiter probe found none (Postgres, SQLite, in-memory). A
+  are skipped when the terminal write's waiter probe found none (every bundled store). A
   waiter registering after that write is covered as before: `signal` takes a waiter before it
   buffers, and `sweepRunWaits` re-checks `waitForRun` waiters.
 - The live lifecycle publish is now tracked by `drain()` (1.x fired it and forgot it; it could write
@@ -204,8 +204,8 @@ on 2.0 from where 1.x left them.
 
 ## 6. Not done / follow-ups (measured candidates)
 
-- MySQL: report the waiter probe (it needs one more `SELECT` after the terminal `UPDATE`, or a
-  `multipleStatements` connection), saving the two completion lookups there too.
+- MySQL: fold the terminal waiter-probe `SELECT` into the `UPDATE` round trip (needs a
+  `multipleStatements` connection or a stored procedure).
 - Insert the dispatched step's `pending` row in the suspend's write (one statement fewer per
   dispatched step; needs the dispatch deferred to quiescence).
 - Group commit of checkpoint upserts across concurrent runs.

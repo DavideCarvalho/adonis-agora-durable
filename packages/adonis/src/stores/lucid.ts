@@ -484,7 +484,25 @@ export class LucidStateStore implements StateStore {
       );
       const applied = result.count > 0;
       if (!applied) return { applied, released: false, settledSeqs: [] };
-      if (!unlessWake && waitSeqs.length === 0) return { applied, released: true, settledSeqs: [] };
+      const probe = opts.waiterProbe;
+      if (!unlessWake && waitSeqs.length === 0) {
+        if (!probe) return { applied, released: true, settledSeqs: [] };
+        // One read answers both completion-time waiter lookups (the engine skips them on `false`).
+        const waitersT = mysqlTable(this.schema, DURABLE_TABLES.signalWaiters);
+        const found = await exec(
+          `select exists(select 1 from ${waitersT} where \`token\` = ?) as w_token, exists(select 1 from ${waitersT} where \`token\` like ? escape '!') as w_prefix, (select \`wake_requested_at\` is not null from ${mysqlTable(this.schema, DURABLE_TABLES.runs)} where \`id\` = ?) as woken`,
+          [probe.token, `${escapeLike(probe.prefix)}%`, runId],
+        );
+        const row = found.rows[0] as Record<string, unknown> | undefined;
+        const truthy = (v: unknown) => v === true || v === 1 || v === '1';
+        return {
+          applied,
+          released: true,
+          settledSeqs: [],
+          woken: truthy(row?.woken),
+          waiters: { token: truthy(row?.w_token), prefix: truthy(row?.w_prefix) },
+        };
+      }
       const read = await exec(
         `select \`locked_by\` as locked_by${waitSeqs.length ? `, (select group_concat(c.\`seq\`) from ${mysqlTable(this.schema, DURABLE_TABLES.checkpoints)} as c where c.\`run_id\` = r.\`id\` and c.\`seq\` in (${waitSeqs.map(() => '?').join(', ')}) and c.\`status\` in ('completed', 'failed')) as settled` : ''} from ${mysqlTable(this.schema, DURABLE_TABLES.runs)} as r where r.\`id\` = ?`,
         [...waitSeqs, runId],
