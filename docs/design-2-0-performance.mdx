@@ -170,6 +170,11 @@ interleaved rounds per build, pinned to the same 4 CPUs as the database containe
 | empty run, statements | 13.8 → 3.5 | 13.9 → 5.3 | 13.8 → 8.4 |
 | 3 × `ctx.child`, statements | 97.8 → 54.0 | 101 → 67.3 | 101 → 88.3 |
 | dispatched `ctx.step` (BullMQ, 4 workers): SQL / step | 8.97 → 5.24 | – | – |
+| dispatched `ctx.step`, step-to-step latency | 13.6 → 13.6 ms (broker-bound: ~120 Redis commands per step on both) | – | – |
+
+Dispatched steps gain in SQL and engine CPU, but not in latency. Their cost sits in the broker (see
+`results-2-0.md`), which this branch leaves unchanged on purpose, so the wire protocol stays
+compatible.
 
 ## Per-dialect plan
 

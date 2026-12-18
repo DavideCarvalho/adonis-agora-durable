@@ -147,6 +147,22 @@ Redis commands are the server's `INFO commandstats` over the whole cluster (engi
 which counts commands run inside BullMQ's Lua scripts too; the wire protocol and key layout are
 unchanged in 2.0.
 
+### More dispatched-step runs (HEAD `133d1cb1`, two interleaved rounds each)
+
+| Scenario | Build | SQL / step | Redis cmds / step | Engine CPU / workflow | wf/s or ms / step |
+| --- | --- | --- | --- | --- | --- |
+| 4 engines × 4 workers, 300 five-step workflows | 1.7 (master) | 9.42, 9.36 | 104, 97 | 20.0, 18.8 ms | 65.0, 64.0 wf/s |
+| 4 engines × 4 workers, 300 five-step workflows | 2.0 | 5.66, 5.33 | 104, 83 | 17.2, 14.5 ms | 59.5, 78.1 wf/s |
+| one workflow, 300 sequential dispatched steps | 1.7 (master) | 7.07, 7.07 | 121, 121 | 1261, 1301 ms | 13.65, 14.36 ms/step |
+| one workflow, 300 sequential dispatched steps | 2.0 | 5.04, 5.05 | 120, 121 | 1187, 1287 ms | 13.61, 14.75 ms/step |
+
+**The dispatched path is bound by the broker, not by SQL.** 2.0 cuts its SQL by 30–40% and some
+engine CPU, but a dispatched step still costs ~100–120 Redis commands (BullMQ's add, move-to-active,
+completion and result jobs, counted with their Lua-internal calls). Its step-to-step latency
+(~13.6 ms) did not move, and 4-engine throughput is within noise. The next lever for dispatched
+steps is the broker path (fewer jobs per step, e.g. a stream consumer for results), which would
+change the wire protocol. It is not part of this branch.
+
 ## After the waiter-probe commit (empty run, single round, pinned)
 
 | Dialect | master `sqlPerWf` | `b0dfca5d` | waiter probe |
