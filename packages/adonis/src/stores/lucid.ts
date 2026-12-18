@@ -235,16 +235,8 @@ export class LucidStateStore implements StateStore {
    */
   private hotReadStatements: Promise<HotReads> | undefined;
   private hotReads(hot: LucidPgHotPath): Promise<HotReads> {
-    this.hotReadStatements ??= hot
-      .rows(COLUMNS_PRESENT_SQL, [
-        this.schema ?? null,
-        [DURABLE_TABLES.runs, DURABLE_TABLES.checkpoints],
-        [...RUN_OPTIONAL_COLUMNS, ...CHECKPOINT_OPTIONAL_COLUMNS],
-      ])
-      .then((rows) => {
-        const present = new Set(
-          rows.map((r) => `${String(r.table_name)}.${String(r.column_name)}`),
-        );
+    this.hotReadStatements ??= this.optionalColumnsPresent(hot)
+      .then((present) => {
         const has = (table: string) => (c: string) => present.has(`${table}.${c}`);
         const runCols = [
           ...RUN_BASE_COLUMNS,
@@ -261,6 +253,32 @@ export class LucidStateStore implements StateStore {
         throw error;
       });
     return this.hotReadStatements;
+  }
+
+  /**
+   * Which of the later-wave columns the runs and checkpoints tables have (`<table>.<column>`): one
+   * `information_schema` read on Postgres, a probe per column elsewhere (once per store).
+   */
+  private async optionalColumnsPresent(hot: LucidPgHotPath): Promise<Set<string>> {
+    if (hot.dialect === 'postgres') {
+      const rows = await hot.rows(COLUMNS_PRESENT_SQL, [
+        this.schema ?? null,
+        [DURABLE_TABLES.runs, DURABLE_TABLES.checkpoints],
+        [...RUN_OPTIONAL_COLUMNS, ...CHECKPOINT_OPTIONAL_COLUMNS],
+      ]);
+      return new Set(rows.map((r) => `${String(r.table_name)}.${String(r.column_name)}`));
+    }
+    const present = new Set<string>();
+    const client = this.client();
+    for (const [table, columns] of [
+      [DURABLE_TABLES.runs, RUN_OPTIONAL_COLUMNS],
+      [DURABLE_TABLES.checkpoints, CHECKPOINT_OPTIONAL_COLUMNS],
+    ] as const) {
+      for (const column of columns) {
+        if (await hasColumn(client, this.schema, table, column)) present.add(`${table}.${column}`);
+      }
+    }
+    return present;
   }
 
   /** Idempotently provision the durable tables (called on boot when `autoSchema` is on). */
@@ -334,7 +352,7 @@ export class LucidStateStore implements StateStore {
       // Nothing to index: the insert alone. Every delete of a run deletes its attribute rows with it
       // (and the 2.0 migration removes the orphans 1.x could leave), so a new run has none to clear.
       const hot = this.hot();
-      if (hot) {
+      if (hot?.dialect === 'postgres') {
         const row = runToRow(run) as unknown as Record<string, unknown>;
         const keys = Object.keys(row);
         const inserted = await hot.rows(
@@ -1082,7 +1100,8 @@ export class LucidStateStore implements StateStore {
     const client = this.client();
     const row = checkpointToRow(checkpoint);
     const hot = this.hot();
-    if (hot) {
+    // ON CONFLICT … RETURNING: Postgres and SQLite (MySQL takes `insertIfAbsent`'s own statement).
+    if (hot && hot.dialect !== 'mysql') {
       const keys = Object.keys(row);
       const values = keys.map((k) => (row as unknown as Record<string, unknown>)[k] ?? null);
       return (await hot.rows(this.sql.insertCheckpointIfAbsent(keys), values)).length > 0;
@@ -1134,7 +1153,7 @@ export class LucidStateStore implements StateStore {
     if (!client.isTransaction) {
       const keys = Object.keys(row);
       const hot = this.hot();
-      if (hot) {
+      if (hot?.dialect === 'postgres') {
         await hot.run(
           upsertCheckpointSql('pg', this.schema, keys),
           keys.map((k) => row[k]),
@@ -1336,7 +1355,9 @@ export class LucidStateStore implements StateStore {
     opts: BeginTurnOptions = {},
   ): Promise<TurnStart | null> {
     const namespaces = this.turnNamespaces(opts.namespaces);
-    const hot = this.hot();
+    // The one statement is Postgres's (a CTE with FOR UPDATE, json_agg): SQLite and MySQL below.
+    const found = this.hot();
+    const hot = found?.dialect === 'postgres' ? found : undefined;
     if (hot) {
       // One statement: the lease's compare-and-set, the start, and the history read (see
       // `beginTurnSql`). The history subqueries see the statement's snapshot, taken before the lease;

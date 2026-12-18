@@ -107,7 +107,7 @@ describe.skipIf(postgres.length === 0).each(postgres)('the Lucid store hot path 
 });
 
 describe('the Lucid store hot path', () => {
-  it('is taken only by a Postgres connection that is not being debugged or a transaction', () => {
+  it('is taken by a Postgres, better-sqlite3 or MySQL connection not being debugged or a transaction', () => {
     const knex = {
       client: { acquireConnection: async () => ({}), releaseConnection: async () => {} },
     };
@@ -116,7 +116,12 @@ describe('the Lucid store hot path', () => {
     expect(LucidPgHotPath.for(client('postgres', false))).toBeInstanceOf(LucidPgHotPath);
     expect(LucidPgHotPath.for(client('postgres', false, true))).toBeUndefined();
     expect(LucidPgHotPath.for(client('postgres', true))).toBeUndefined();
-    expect(LucidPgHotPath.for(client('mysql', false))).toBeUndefined();
-    expect(LucidPgHotPath.for(client('better-sqlite3', false))).toBeUndefined();
+    expect(LucidPgHotPath.for(client('mysql', false))?.dialect).toBe('mysql');
+    expect(LucidPgHotPath.for(client('better-sqlite3', false))?.dialect).toBe('sqlite');
+    expect(LucidPgHotPath.for(client('better-sqlite3', false, true))).toBeUndefined();
+    expect(LucidPgHotPath.for(client('mysql', true))).toBeUndefined();
+    // No hot path for the other SQLite drivers (their connections are not better-sqlite3's).
+    expect(LucidPgHotPath.for(client('sqlite3', false))).toBeUndefined();
+    expect(LucidPgHotPath.for(client('libsql', false))).toBeUndefined();
   });
 });
