@@ -32,6 +32,10 @@ const { createDurableTables } = await dist('stores/lucid-schema.js');
 const { LucidStateStore } = await dist('stores/lucid.js');
 const { BullMQTransport } = await dist('transports/bullmq/bullmq-transport.js');
 const { createBullMQDeps } = await dist('transports/bullmq/deps.js');
+const { DbTransport } = await dist('transports/db.js');
+const { createDurableTransportTables } = await dist('transports/db-schema.js');
+// BENCH_TRANSPORT=db: the db transport on the bench database instead of BullMQ (no Redis).
+const TRANSPORT = process.env.BENCH_TRANSPORT ?? 'bullmq';
 
 const REDIS_URL = process.env.DURABLE_REDIS_URL ?? 'redis://127.0.0.1:56871';
 const WF = Number(process.env.BENCH_WF ?? 1000);
@@ -44,29 +48,37 @@ const STEPS = ['bench.s1', 'bench.s2', 'bench.s3', 'bench.s4', 'bench.s5', 'benc
 
 const send = (msg) => process.send?.(msg);
 
-async function makeTransport(id, opts = {}) {
+async function makeTransport(id, opts = {}, db) {
+  if (TRANSPORT === 'db') {
+    return new DbTransport({ db: db ?? (await openDb(NAME, POOL)), ...opts });
+  }
   const deps = await createBullMQDeps(REDIS_URL);
   return new BullMQTransport({ deps, prefix: PREFIX, instanceId: id, ...opts });
 }
 
 const role = process.argv[2];
 if (role === '--worker') {
-  const t = await makeTransport(`w-${process.pid}`, { concurrency: STEP_CONCURRENCY });
+  const wdb = TRANSPORT === 'db' ? await openDb(NAME, POOL) : undefined;
+  const wsql = wdb ? countStatements(wdb) : undefined;
+  const t = await makeTransport(`w-${process.pid}`, { concurrency: STEP_CONCURRENCY }, wdb);
   for (const name of STEPS) {
     t.handle(name, async (input) => (name === 'bench.now' ? Date.now() : input + 1));
   }
   send('ready');
   process.on('message', async (m) => {
     if (m === 'stop') {
+      for (const [text, n] of wsql?.top() ?? []) console.log('worker', String(n).padStart(6), text);
+      send({ statements: wsql?.count() ?? 0 });
       await t.close();
       process.exit(0);
     }
+    if (m === 'go') wsql?.clear();
   });
 } else if (role === '--engine') {
   const db = await openDb(NAME, POOL);
   const sql = countStatements(db);
   const id = `e-${process.pid}`;
-  const t = await makeTransport(id);
+  const t = await makeTransport(id, {}, db);
   const engine = new WorkflowEngine({
     store: new LucidStateStore(db, { preparedStatements: process.env.BENCH_PREPARED === '1' }),
     transport: t,
@@ -119,13 +131,16 @@ if (role === '--worker') {
   const engines = Number(process.argv[2] ?? 1);
   const workers = Number(process.argv[3] ?? 4);
   const scenario = process.argv[4] ?? 'throughput';
-  const deps = await createBullMQDeps(REDIS_URL);
-  const redis = deps.makeRedis();
-  await redis.flushall();
-  await redis.quit();
+  if (TRANSPORT !== 'db') {
+    const deps = await createBullMQDeps(REDIS_URL);
+    const redis = deps.makeRedis();
+    await redis.flushall();
+    await redis.quit();
+  }
   await resetDb(NAME);
   const admin = await openDb(NAME, 2);
   await createDurableTables(admin);
+  if (TRANSPORT === 'db') await createDurableTransportTables(admin);
   const self = fileURLToPath(import.meta.url);
   // BENCH_PROF=<dir>: the engines write a V8 CPU profile there when they exit.
   const prof = process.env.BENCH_PROF;
@@ -140,6 +155,7 @@ if (role === '--worker') {
   };
   const ws = await Promise.all(Array.from({ length: workers }, () => spawn('--worker')));
   const es = await Promise.all(Array.from({ length: engines }, () => spawn('--engine')));
+  for (const w of ws) w.send('go');
   const t0 = performance.now();
   let ids;
   if (scenario === 'throughput') {
@@ -186,7 +202,15 @@ if (role === '--worker') {
         }),
     ),
   );
-  for (const w of ws) w.send('stop');
+  const workerReports = await Promise.all(
+    ws.map(
+      (w) =>
+        new Promise((res) => {
+          w.once('message', res);
+          w.send('stop');
+        }),
+    ),
+  );
   const steps = scenario === 'throughput' ? WF * 5 : LONG_STEPS;
   const sum = (k) => reports.reduce((a, r) => a + (r[k] ?? 0), 0);
   const max = (k) => Math.max(...reports.map((r) => r[k] ?? 0));
@@ -194,6 +218,13 @@ if (role === '--worker') {
     sqlPerStep: Number((sum('statements') / steps).toFixed(2)),
     stickyHitPct: Number(((100 * sum('hits')) / steps).toFixed(1)),
     engineCpuMsPerWf: Number((sum('cpuMs') / (scenario === 'throughput' ? WF : 1)).toFixed(2)),
+    ...(TRANSPORT === 'db'
+      ? {
+          workerSqlPerStep: Number(
+            (workerReports.reduce((a, r) => a + (r?.statements ?? 0), 0) / steps).toFixed(2),
+          ),
+        }
+      : {}),
     loopP99Ms: max('loopP99Ms'),
     heapPeakMb: max('heapPeakMb'),
   };
@@ -216,7 +247,10 @@ if (role === '--worker') {
       ((stamps.at(-1) - stamps[stamps.length - 1 - q]) / q).toFixed(2),
     );
   }
-  console.log(`agora ${DIALECT} e${engines} w${workers} ${scenario}`, JSON.stringify(out));
+  console.log(
+    `agora ${DIALECT} ${TRANSPORT} e${engines} w${workers} ${scenario}`,
+    JSON.stringify(out),
+  );
   await admin.manager.closeAll();
   process.exit(0);
 }

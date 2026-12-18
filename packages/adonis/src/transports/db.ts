@@ -179,6 +179,8 @@ interface TaskRow {
   reclaims?: number | string | null;
   /** `step` or `workflow`; absent on a legacy table (every row is a step there). */
   kind?: string | null;
+  /** When this round claimed the row (or last renewed the claim), as the claim wrote it. */
+  claimed_at?: number | string | null;
 }
 interface ResultRow {
   step_id: string;
@@ -898,7 +900,7 @@ export class DbTransport implements Transport, ControlPlane {
         );
         return;
       }
-      if (!(await this.#stillHolds(task.stepId, token))) {
+      if (!this.#claimFresh(row) && !(await this.#stillHolds(task.stepId, token))) {
         this.#release(this.#t.tasks, token, task.stepId);
         this.#onError(
           new Error(
@@ -989,7 +991,7 @@ export class DbTransport implements Transport, ControlPlane {
         );
         return;
       }
-      if (!(await this.#stillHolds(id, token))) {
+      if (!this.#claimFresh(row) && !(await this.#stillHolds(id, token))) {
         this.#release(this.#t.tasks, token, id);
         this.#onError(
           new Error(
@@ -1095,6 +1097,17 @@ export class DbTransport implements Transport, ControlPlane {
       .delete();
   }
 
+  /**
+   * Whether this round's claim on `row` is too young for any other instance to have taken it over:
+   * a takeover needs the claim to lapse (`leaseMs` without a renewal), so within half of that the row
+   * is still this round's, and the re-stamp of {@link #stillHolds} (one UPDATE per task) is skipped.
+   * The renewal timer keeps extending the claim while the task runs.
+   */
+  #claimFresh(row: { claimed_at?: number | string | null }): boolean {
+    const at = Number(row.claimed_at);
+    return Number.isFinite(at) && at > 0 && this.#now() - at < this.#leaseMs / 2;
+  }
+
   /** Re-stamp the row's claim if this round still holds it; `false` once another instance took it. */
   async #stillHolds(stepId: string, token: string): Promise<boolean> {
     const updated = await this.#client()
@@ -1117,7 +1130,39 @@ export class DbTransport implements Transport, ControlPlane {
     result: StepResult,
     sealed = true,
   ): Promise<boolean> {
-    return this.#client().transaction(async (trx) => {
+    const client = this.#client();
+    if (client.dialect.name === 'postgres' && !client.isTransaction) {
+      // One statement on Postgres: the delete and the insert as data-modifying CTEs, the insert
+      // reading the deleted row, so the result is written only when this claim deleted the task.
+      const row = await this.#resultRow(result, sealed);
+      const answer = (await client.rawQuery(
+        `with "deleted" as (delete from ?? where "step_id" = ? and "claimed_by" = ? returning "step_id"),
+          "inserted" as (insert into ?? ("step_id", "run_id", "seq", "status", "namespace", "output",
+            "error", "started_at", "events", "claimed_by", "claimed_at", "created_at")
+            select ?::text, ?::text, ?::int, ?::text, ?::text, ?::text, ?::text, ?::bigint, ?::text,
+              null, null, ?::bigint from "deleted"
+            on conflict ("step_id") do nothing)
+        select count(*)::int as "n" from "deleted"`,
+        [
+          this.#t.tasks,
+          stepId,
+          token,
+          this.#t.results,
+          row.step_id,
+          row.run_id,
+          row.seq,
+          row.status,
+          row.namespace,
+          row.output,
+          row.error,
+          row.started_at,
+          row.events,
+          row.created_at,
+        ] as never[],
+      )) as { rows?: Array<{ n: number | string }> };
+      return Number(answer.rows?.[0]?.n ?? 0) > 0;
+    }
+    return client.transaction(async (trx) => {
       const deleted = await trx
         .knexQuery()
         .from(this.#t.tasks)
@@ -1130,31 +1175,36 @@ export class DbTransport implements Transport, ControlPlane {
     });
   }
 
+  /** The results-table row of `plain`, sealed when `seal`. */
+  async #resultRow(plain: StepResult, seal: boolean) {
+    const result = seal ? await this.#messages.seal('result', plain) : plain;
+    const sealed = isSealedMessage(result);
+    return {
+      step_id: result.stepId,
+      run_id: result.runId,
+      seq: result.seq,
+      status: result.status,
+      namespace: this.#namespaceValue(),
+      // Sealed: the error column carries the seal, output and events nothing.
+      output: sealed ? null : toJson(result.output),
+      error: sealed ? sealedColumn(result) : toJson(result.error),
+      started_at: result.startedAt ?? null,
+      events: sealed ? null : toJson(result.events),
+      claimed_by: null,
+      claimed_at: null,
+      created_at: this.#now(),
+    };
+  }
+
   async #insertResult(
     plain: StepResult,
     client: Client = this.#client(),
     seal = true,
   ): Promise<void> {
-    const result = seal ? await this.#messages.seal('result', plain) : plain;
-    const sealed = isSealedMessage(result);
     await client
       .insertQuery()
       .table(this.#t.results)
-      .knexQuery.insert({
-        step_id: result.stepId,
-        run_id: result.runId,
-        seq: result.seq,
-        status: result.status,
-        namespace: this.#namespaceValue(),
-        // Sealed: the error column carries the seal, output and events nothing.
-        output: sealed ? null : toJson(result.output),
-        error: sealed ? sealedColumn(result) : toJson(result.error),
-        started_at: result.startedAt ?? null,
-        events: sealed ? null : toJson(result.events),
-        claimed_by: null,
-        claimed_at: null,
-        created_at: this.#now(),
-      })
+      .knexQuery.insert(await this.#resultRow(plain, seal))
       .onConflict('step_id')
       .ignore();
   }
