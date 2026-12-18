@@ -383,6 +383,23 @@ export class BullMQTransport implements Transport {
   readonly #registryNonce = randomUUID().slice(0, 8);
   /** Every entry this process advertises, by {@link ownEntryKey}; written by {@link #flushRegistry}. */
   readonly #own = new Map<string, OwnEntry>();
+  /** Bumped on every change to {@link #own}: keys {@link #mergedRegistry}. */
+  #ownVersion = 0;
+  /**
+   * The last merged registry read (see {@link #registryEntries}), reused for at most
+   * {@link MERGED_REGISTRY_REUSE_MS} while its inputs are the same objects: every dispatch reads the
+   * descriptors, and the merge (sets over every entry) was paid each time.
+   */
+  #mergedRegistry:
+    | {
+        prefix: string;
+        hashed: RegistrySnapshot;
+        legacy: RegistrySnapshot;
+        ownVersion: number;
+        at: number;
+        entries: RegistrySnapshot;
+      }
+    | undefined;
   /** The flush scheduled for the next macrotask, if any (see #scheduleRegistryFlush). */
   #registryFlush: Promise<void> | undefined;
   /** The instances-hash fields this transport has written, by hash key (removed on close). */
@@ -922,6 +939,7 @@ export class BullMQTransport implements Transport {
           this.#own.delete(
             ownEntryKey(parsed.effPrefix, parsed.instance, parsed.kind, parsed.token),
           );
+          this.#ownVersion += 1;
         }
         await Promise.all([
           client.del?.(...keys),
@@ -1994,6 +2012,7 @@ export class BullMQTransport implements Transport {
   async #removeOwnHeartbeats(): Promise<void> {
     const tokens = [...this.#heartbeatTokens];
     this.#own.clear();
+    this.#ownVersion += 1;
     const removals: Array<Promise<unknown> | undefined> = [];
     if (this.#hashesSupported()) {
       const client = this.#registryClient() as Required<RegistryCommands> & RedisLike;
@@ -2043,6 +2062,7 @@ export class BullMQTransport implements Transport {
     value: string,
     ttlSeconds: number,
   ): void {
+    this.#ownVersion += 1;
     this.#own.set(ownEntryKey(effPrefix, instance, kind, token), {
       effPrefix,
       instance,
@@ -2082,6 +2102,7 @@ export class BullMQTransport implements Transport {
     for (const [id, entry] of this.#own) {
       if (entry.expiresAt <= now) {
         this.#own.delete(id);
+        this.#ownVersion += 1;
         continue;
       }
       const key = workerInstancesKey(entry.effPrefix);
@@ -2331,6 +2352,19 @@ export class BullMQTransport implements Transport {
       this.#legacyEntries(),
     ]);
     const now = Date.now();
+    const memo = this.#mergedRegistry;
+    if (
+      maxAgeMs > 0 &&
+      memo !== undefined &&
+      memo.prefix === prefix &&
+      memo.hashed === hashed &&
+      memo.legacy === legacy &&
+      memo.ownVersion === this.#ownVersion &&
+      now - memo.at < MERGED_REGISTRY_REUSE_MS
+    ) {
+      return memo.entries;
+    }
+    const ownVersion = this.#ownVersion;
     const own = this.#ownEntries(prefix, now);
     const live = (e: RegistryEntry) => e.expiresAt === undefined || e.expiresAt > now;
     // A walk is up to a walk interval old: keep a walked beat that was live at the walk.
@@ -2341,7 +2375,7 @@ export class BullMQTransport implements Transport {
         now - lastBeatAt < WORKER_HEARTBEAT_TTL_SECONDS * 1000 + this.#legacyScanIntervalMs
       );
     };
-    return {
+    const entries: RegistrySnapshot = {
       heartbeats: mergeEntries(
         mergeEntries(own.heartbeats, hashed.heartbeats.filter(live)),
         legacy.heartbeats,
@@ -2352,6 +2386,8 @@ export class BullMQTransport implements Transport {
         legacy.descriptors,
       ),
     };
+    this.#mergedRegistry = { prefix, hashed, legacy, ownVersion, at: now, entries };
+    return entries;
   }
 
   /**
@@ -2998,6 +3034,11 @@ const WORKER_HEARTBEAT_READ_TTL_MS = 5_000;
  * process's own entries never wait for it.
  */
 const REGISTRY_READ_MAX_AGE_MS = 30_000;
+/**
+ * How long a merged registry read is reused while its inputs are unchanged: an entry expiring in
+ * that window can stay listed that much longer (beats live for seconds).
+ */
+const MERGED_REGISTRY_REUSE_MS = 250;
 /** Default `workerRegistry.legacyScanIntervalMs`: the least time between two compatibility walks. */
 const DEFAULT_LEGACY_SCAN_INTERVAL_MS = 60_000;
 /** Default `workerRegistry.legacyWriteIntervalMs`: how often the keys older readers read are refreshed. */
