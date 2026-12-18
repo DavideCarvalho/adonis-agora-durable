@@ -132,7 +132,7 @@ export class LucidPgHotPath {
   async run(
     sql: string,
     values: unknown[],
-  ): Promise<{ rows: Record<string, unknown>[]; count: number }> {
+  ): Promise<{ rows: Record<string, unknown>[]; count: number; insertId?: number }> {
     if (this.dialect === 'sqlite') return this.runSqlite(sql, values);
     if (this.dialect === 'mysql') return this.runMysql(sql, values);
     const text = numbered(sql);
@@ -148,40 +148,69 @@ export class LucidPgHotPath {
     }
   }
 
+  /**
+   * SQLite only: run `fn`'s statements in one `BEGIN IMMEDIATE` transaction, synchronously on the one
+   * connection (one commit). `exec` resolves a reader's rows, or a writer's changed-row count.
+   */
+  async sqliteTransaction<T>(
+    fn: (exec: (sql: string, values: unknown[]) => Record<string, unknown>[] | number) => T,
+  ): Promise<T> {
+    if (this.dialect !== 'sqlite') throw new Error('sqliteTransaction is SQLite-only');
+    const connection = (await this.knex.client.acquireConnection()) as SqliteConnection;
+    try {
+      const exec = (sql: string, values: unknown[]): Record<string, unknown>[] | number => {
+        const expanded = expandArrays(sql, values);
+        const params = expanded.values.map(sqliteValue);
+        this.knex.emit?.('query', { method: 'raw', sql: expanded.sql, bindings: params });
+        const statement = this.sqliteStatement(connection, expanded.sql);
+        return statement.reader ? statement.all(params) : statement.run(params).changes;
+      };
+      exec('begin immediate', []);
+      try {
+        const out = fn(exec);
+        exec('commit', []);
+        return out;
+      } catch (error) {
+        exec('rollback', []);
+        throw error;
+      }
+    } finally {
+      await this.knex.client.releaseConnection(connection);
+    }
+  }
+
+  /** `sql` prepared on `connection`, from its cache (LRU) or freshly. */
+  private sqliteStatement(connection: SqliteConnection, sql: string): SqliteStatement {
+    let cache = sqliteStatements.get(connection);
+    if (!cache) {
+      cache = new Map();
+      sqliteStatements.set(connection, cache);
+    }
+    let statement = cache.get(sql);
+    if (statement) {
+      cache.delete(sql);
+    } else {
+      statement = connection.prepare(sql);
+      if (cache.size >= SQLITE_STATEMENT_CACHE) {
+        const oldest = cache.keys().next().value as string;
+        cache.delete(oldest);
+      }
+    }
+    cache.set(sql, statement);
+    return statement;
+  }
+
   private async runSqlite(
     sql: string,
     values: unknown[],
   ): Promise<{ rows: Record<string, unknown>[]; count: number }> {
     const expanded = expandArrays(sql, values);
     // As Knex's better-sqlite3 client binds them: a Date as its time, a boolean as 0/1.
-    const params = expanded.values.map((v) =>
-      v instanceof Date
-        ? v.valueOf()
-        : typeof v === 'boolean'
-          ? Number(v)
-          : v === undefined
-            ? null
-            : v,
-    );
+    const params = expanded.values.map(sqliteValue);
     this.knex.emit?.('query', { method: 'raw', sql: expanded.sql, bindings: params });
     const connection = (await this.knex.client.acquireConnection()) as SqliteConnection;
     try {
-      let cache = sqliteStatements.get(connection);
-      if (!cache) {
-        cache = new Map();
-        sqliteStatements.set(connection, cache);
-      }
-      let statement = cache.get(expanded.sql);
-      if (statement) {
-        cache.delete(expanded.sql);
-      } else {
-        statement = connection.prepare(expanded.sql);
-        if (cache.size >= SQLITE_STATEMENT_CACHE) {
-          const oldest = cache.keys().next().value as string;
-          cache.delete(oldest);
-        }
-      }
-      cache.set(expanded.sql, statement);
+      const statement = this.sqliteStatement(connection, expanded.sql);
       if (statement.reader) {
         const rows = statement.all(params);
         return { rows, count: rows.length };
@@ -195,7 +224,7 @@ export class LucidPgHotPath {
   private async runMysql(
     sql: string,
     values: unknown[],
-  ): Promise<{ rows: Record<string, unknown>[]; count: number }> {
+  ): Promise<{ rows: Record<string, unknown>[]; count: number; insertId?: number }> {
     const expanded = expandArrays(sql, values);
     const text = backquoted(expanded.sql);
     this.knex.emit?.('query', { method: 'raw', sql: text, bindings: expanded.values });
@@ -209,7 +238,8 @@ export class LucidPgHotPath {
       if (Array.isArray(result)) {
         return { rows: result as Record<string, unknown>[], count: result.length };
       }
-      return { rows: [], count: Number((result as { affectedRows?: number }).affectedRows ?? 0) };
+      const ok = result as { affectedRows?: number; insertId?: number };
+      return { rows: [], count: Number(ok.affectedRows ?? 0), insertId: Number(ok.insertId ?? 0) };
     } finally {
       await this.knex.client.releaseConnection(connection);
     }
@@ -223,6 +253,13 @@ export class LucidPgHotPath {
 
 /** How many rewritten texts each of the caches below keeps before starting over. */
 const TEXT_CACHE_MAX = 2_000;
+
+/** A binding as Knex's better-sqlite3 client binds it: a Date as its time, a boolean as 0/1. */
+function sqliteValue(v: unknown): unknown {
+  if (v instanceof Date) return v.valueOf();
+  if (typeof v === 'boolean') return Number(v);
+  return v === undefined ? null : v;
+}
 
 /** {@link expandArrays}'s rewritten texts, by text and array lengths. */
 const expandedTexts = new Map<string, string>();

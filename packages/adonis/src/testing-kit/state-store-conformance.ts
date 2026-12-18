@@ -6,6 +6,7 @@ import {
   type StateStore,
   type StepCheckpoint,
   type StepSettlement,
+  turnStartKey,
   WorkflowEngine,
   type WorkflowRun,
 } from '../index.js';
@@ -1151,6 +1152,259 @@ export function runStateStoreContract(name: string, makeStore: StateStoreFactory
         // Expired: taken over.
         expect((await store.tryLockRunAndGet('r1', 'b', 4_000, 2_000))?.lockedBy).toBe('b');
         expect(await store.tryLockRunAndGet('missing', 'a', 2_000, 1_000)).toBeNull();
+      },
+    );
+
+    t('beginTurn takes a free or expired lease and reads the run (when implemented)', async () => {
+      if (!store.beginTurn) return;
+      const beginTurn = store.beginTurn.bind(store);
+      await store.createRun(run({ status: 'suspended' }));
+      const turn = await beginTurn('r1', 'a', 2_000, 1_000);
+      expect(turn?.run.id).toBe('r1');
+      expect(turn?.run.status).toBe('suspended');
+      expect(turn?.run.input).toEqual({ orderId: 'o1' });
+      expect(turn?.run.lockedBy).toBe('a');
+      expect(turn?.run.lockedUntil).toBe(2_000);
+      expect(turn?.started).toBe(false);
+      expect(turn?.history).toBeUndefined();
+      // Held: another owner gets nothing, and the lease is unchanged.
+      expect(await beginTurn('r1', 'b', 3_000, 1_500)).toBeNull();
+      expect((await store.getRun('r1'))?.lockedBy).toBe('a');
+      // Expired: taken over.
+      expect((await beginTurn('r1', 'b', 4_000, 2_000))?.run.lockedBy).toBe('b');
+      expect(await beginTurn('missing', 'a', 2_000, 1_000)).toBeNull();
+    });
+
+    t('beginTurn starts a pending run only of a listed workflow (when implemented)', async () => {
+      if (!store.beginTurn) return;
+      const beginTurn = store.beginTurn.bind(store);
+      await store.createRun(run({ id: 'p1', status: 'pending' }));
+      await store.createRun(run({ id: 'p2', status: 'pending', workflow: 'other' }));
+      const key = turnStartKey('checkout', '1');
+      const first = await beginTurn('p1', 'a', 2_000, 1_000, { startWorkflows: [key] });
+      expect(first?.started).toBe(true);
+      expect(first?.run.status).toBe('running');
+      expect(first?.run.updatedAt.getTime()).toBe(1_000);
+      expect((await store.getRun('p1'))?.status).toBe('running');
+      const second = await beginTurn('p2', 'a', 2_000, 1_000, { startWorkflows: [key] });
+      expect(second?.started).toBe(false);
+      expect(second?.run.status).toBe('pending');
+      // Not pending any more: a later turn does not start it again.
+      await store.releaseRunLock('p1', 'a');
+      const again = await beginTurn('p1', 'a', 3_000, 2_500, { startWorkflows: [key] });
+      expect(again?.started).toBe(false);
+      expect(again?.run.status).toBe('running');
+    });
+
+    t('beginTurn leaves a skipped status alone (when implemented)', async () => {
+      if (!store.beginTurn) return;
+      const beginTurn = store.beginTurn.bind(store);
+      await store.createRun(run({ id: 'done', status: 'completed' }));
+      expect(
+        await beginTurn('done', 'a', 2_000, 1_000, { skipStatuses: ['completed'] }),
+      ).toBeNull();
+      expect((await store.getRun('done'))?.lockedBy).toBeUndefined();
+    });
+
+    t(
+      'beginTurn reads the history and its frontier under the lease (when implemented)',
+      async () => {
+        if (!store.beginTurn) return;
+        const beginTurn = store.beginTurn.bind(store);
+        await store.createRun(run());
+        const empty = await beginTurn('r1', 'a', 2_000, 1_000, { history: true });
+        expect(empty?.history).toEqual([]);
+        expect(empty?.frontier).toBe(-1);
+        await store.releaseRunLock('r1', 'a');
+        await store.saveCheckpoint(checkpoint({ seq: 0, input: { secret: 1 } }));
+        await store.saveCheckpoint(
+          checkpoint({ seq: 2, status: 'pending', input: { x: 2 }, output: undefined }),
+        );
+        // A waiter past every checkpoint: an unbounded signal wait writes only its waiter row.
+        await store.putSignalWaiter({ token: 'sig-r1', runId: 'r1', seq: 5 });
+        const turn = await beginTurn('r1', 'a', 2_000, 1_000, { history: true });
+        expect(turn?.history?.map((cp) => [cp.seq, cp.status])).toEqual([
+          [0, 'completed'],
+          [2, 'pending'],
+        ]);
+        // A completed row is replayed from its output: its input is left out. A pending one keeps it.
+        expect(turn?.history?.[0]?.input).toBeUndefined();
+        expect(turn?.history?.[0]?.output).toEqual({ ok: true });
+        expect(turn?.history?.[1]?.input).toEqual({ x: 2 });
+        expect(turn?.frontier).toBe(5);
+        await store.takeSignalWaiter('sig-r1');
+        await store.releaseRunLock('r1', 'a');
+        expect((await beginTurn('r1', 'a', 2_000, 1_000, { history: true }))?.frontier).toBe(2);
+      },
+    );
+
+    t(
+      'settleTurn writes the outcome and lets go of the lease in one step (when implemented)',
+      async () => {
+        if (!store.settleTurn) return;
+        const settleTurn = store.settleTurn.bind(store);
+        await store.createRun(run({ status: 'running' }));
+        await store.tryLockRun('r1', 'a', 5_000, 1_000);
+        const done = await settleTurn(
+          'r1',
+          'a',
+          ['running'],
+          { status: 'completed', output: { ok: 1 }, updatedAt: new Date(2_000) },
+          { release: 'always' },
+        );
+        expect(done).toMatchObject({ applied: true, released: true, settledSeqs: [] });
+        const after = await store.getRun('r1');
+        expect(after?.status).toBe('completed');
+        expect(after?.output).toEqual({ ok: 1 });
+        expect(after?.lockedBy).toBeUndefined();
+        expect(after?.lockedUntil).toBeUndefined();
+        // Not eligible any more: nothing is written, and nothing is released.
+        await store.tryLockRun('r1', 'b', 9_000, 3_000);
+        const again = await settleTurn(
+          'r1',
+          'b',
+          ['running'],
+          { status: 'failed' },
+          {
+            release: 'always',
+          },
+        );
+        expect(again.applied).toBe(false);
+        expect((await store.getRun('r1'))?.lockedBy).toBe('b');
+      },
+    );
+
+    t('settleTurn leaves a lease it does not hold alone (when implemented)', async () => {
+      if (!store.settleTurn) return;
+      const settleTurn = store.settleTurn.bind(store);
+      await store.createRun(run({ status: 'running' }));
+      await store.tryLockRun('r1', 'other', 5_000, 1_000);
+      const done = await settleTurn(
+        'r1',
+        'a',
+        ['running'],
+        { status: 'suspended' },
+        {
+          release: 'unlessWakeRequested',
+        },
+      );
+      expect(done.applied).toBe(true);
+      expect(done.released).toBe(true);
+      expect((await store.getRun('r1'))?.lockedBy).toBe('other');
+    });
+
+    t(
+      'settleTurn keeps the lease of a suspend a wake request asked another turn of (when implemented)',
+      async () => {
+        if (!store.settleTurn) return;
+        const settleTurn = store.settleTurn.bind(store);
+        await store.createRun(run({ status: 'running' }));
+        await store.tryLockRun('r1', 'a', 5_000, 1_000);
+        await store.updateRun('r1', { wakeRequestedAt: 1_500 });
+        const kept = await settleTurn(
+          'r1',
+          'a',
+          ['running'],
+          { status: 'suspended', wakeAt: 9_000, updatedAt: new Date(2_000) },
+          { release: 'unlessWakeRequested' },
+        );
+        expect(kept).toMatchObject({ applied: true, released: false, settledSeqs: [] });
+        const after = await store.getRun('r1');
+        expect(after?.status).toBe('suspended');
+        expect(after?.wakeAt).toBe(9_000);
+        expect(after?.lockedBy).toBe('a');
+      },
+    );
+
+    t(
+      'settleTurn reports which waited seqs are settled, read with the release (when implemented)',
+      async () => {
+        if (!store.settleTurn) return;
+        const settleTurn = store.settleTurn.bind(store);
+        await store.createRun(run({ status: 'running' }));
+        await store.tryLockRun('r1', 'a', 5_000, 1_000);
+        await store.saveCheckpoint(checkpoint({ seq: 1, status: 'completed' }));
+        await store.saveCheckpoint(checkpoint({ seq: 2, status: 'pending', output: undefined }));
+        await store.saveCheckpoint(checkpoint({ seq: 3, status: 'failed', output: undefined }));
+        const parked = await settleTurn(
+          'r1',
+          'a',
+          ['running'],
+          { status: 'suspended' },
+          {
+            release: 'unlessWakeRequested',
+            waitSeqs: [1, 2, 3, 4],
+          },
+        );
+        expect(parked.applied).toBe(true);
+        expect(parked.released).toBe(true);
+        expect([...parked.settledSeqs].sort()).toEqual([1, 3]);
+        expect((await store.getRun('r1'))?.lockedBy).toBeUndefined();
+      },
+    );
+
+    t('settleTurn reports the waiters it was asked to probe (when the store probes)', async () => {
+      if (!store.settleTurn) return;
+      const settleTurn = store.settleTurn.bind(store);
+      await store.createRun(run({ status: 'running' }));
+      await store.tryLockRun('r1', 'a', 5_000, 1_000);
+      await store.putSignalWaiter({ token: 'child:r1', runId: 'p', seq: 3 });
+      await store.putSignalWaiter({ token: 'runwait:r1#w1#0', runId: 'w1', seq: 0 });
+      await store.putSignalWaiter({ token: 'runwait:r10#w2#0', runId: 'w2', seq: 0 });
+      const done = await settleTurn(
+        'r1',
+        'a',
+        ['running'],
+        { status: 'completed' },
+        {
+          release: 'always',
+          waiterProbe: { token: 'child:r1', prefix: 'runwait:r1#' },
+        },
+      );
+      if (done.waiters !== undefined) {
+        expect(done.waiters).toEqual({ token: true, prefix: true });
+      }
+      await store.createRun(run({ id: 'r2', status: 'running' }));
+      const none = await settleTurn(
+        'r2',
+        'a',
+        ['running'],
+        { status: 'completed' },
+        {
+          release: 'always',
+          waiterProbe: { token: 'child:r2', prefix: 'runwait:r2#' },
+        },
+      );
+      if (none.waiters !== undefined) {
+        expect(none.waiters).toEqual({ token: false, prefix: false });
+      }
+    });
+
+    t(
+      'settleTurn drops the singleton admission marker of a terminal settle (when implemented)',
+      async () => {
+        if (!store.settleTurn) return;
+        const settleTurn = store.settleTurn.bind(store);
+        await store.createRun(
+          run({
+            status: 'running',
+            tags: ['keep', 'durable:singleton:admitted', 'durable:singleton:tracked'],
+          }),
+        );
+        await store.tryLockRun('r1', 'a', 5_000, 1_000);
+        const done = await settleTurn(
+          'r1',
+          'a',
+          ['running'],
+          { status: 'completed' },
+          {
+            release: 'always',
+          },
+        );
+        expect(done.applied).toBe(true);
+        const after = await store.getRun('r1');
+        expect(after?.tags).toEqual(['keep']);
+        expect(after?.lockedBy).toBeUndefined();
       },
     );
 

@@ -4,9 +4,10 @@ import { WorkflowEngine } from '../../src/engine.js';
 import type {
   RemoteTask,
   RunStatus,
+  SettleTurnOptions,
   StepResult,
-  SuspendRelease,
   Transport,
+  TurnSettle,
   WorkflowRun,
 } from '../../src/interfaces.js';
 import { LucidStateStore } from '../../src/stores/lucid.js';
@@ -15,7 +16,7 @@ import { dbBackends } from '../support/backends.js';
 
 /**
  * A turn's suspend on Postgres lets go of the lease and re-checks the positions it waits on in the
- * same statement (`suspendRunReleasingLease`). What the separate re-check guaranteed still holds: a
+ * same statement (`settleTurn`). What the separate re-check guaranteed still holds: a
  * step that settled while the turn held its lease, whose own resume was lost, re-drives the run.
  */
 
@@ -37,18 +38,20 @@ class CapturingTransport implements Transport {
 class HookedStore extends LucidStateStore {
   before: (() => Promise<void>) | undefined;
   combined = 0;
-  override async suspendRunReleasingLease(
+  override async settleTurn(
     runId: string,
+    owner: string,
     expected: RunStatus[],
     patch: Partial<WorkflowRun>,
-    owner: string,
-    waitSeqs: number[],
-  ): Promise<SuspendRelease | undefined> {
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle> {
+    if (opts.release !== 'unlessWakeRequested')
+      return super.settleTurn(runId, owner, expected, patch, opts);
     const hook = this.before;
     this.before = undefined;
     await hook?.();
-    const done = await super.suspendRunReleasingLease(runId, expected, patch, owner, waitSeqs);
-    if (done) this.combined += 1;
+    const done = await super.settleTurn(runId, owner, expected, patch, opts);
+    this.combined += 1;
     return done;
   }
 }

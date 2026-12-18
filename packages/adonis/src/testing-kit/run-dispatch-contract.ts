@@ -4,6 +4,7 @@ import {
   type RunDispatch,
   type StateStore,
   type Transport,
+  turnStartKey,
   type WorkflowCtx,
   WorkflowEngine,
 } from '../index.js';
@@ -141,6 +142,14 @@ export async function assertMidTurnChildWake(opts: {
     new Proxy(inner, {
       get(target, prop, receiver) {
         const value = Reflect.get(target, prop, receiver);
+        // The fused turn steps (when the store has them) go through this proxy's own steps, so its
+        // hooks apply to them as to the separate calls.
+        if (prop === 'settleTurn' && inner.settleTurn) {
+          return composedSettleTurn(receiver as StateStore, inner);
+        }
+        if (prop === 'beginTurn' && inner.beginTurn) {
+          return composedBeginTurn(receiver as StateStore, inner);
+        }
         if (label === 'a' && settled) {
           // The holder's post-turn re-check reads `hasSignalWaiter` first: refused.
           if (opts.holderSkipsItsRecheck && prop === 'hasSignalWaiter') {
@@ -341,6 +350,12 @@ export async function assertSingleInstanceSingletonFan(opts: {
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
+      if (prop === 'settleTurn' && inner.settleTurn) {
+        return composedSettleTurn(receiver as StateStore, inner);
+      }
+      if (prop === 'beginTurn' && inner.beginTurn) {
+        return composedBeginTurn(receiver as StateStore, inner);
+      }
       if (prop === 'updateRunIf') {
         return async (runId: string, statuses: never, patch: { status?: string }) => {
           // The fan's suspend: the first one with a child out (a `running` placeholder).
@@ -437,6 +452,74 @@ export async function assertSingleInstanceSingletonFan(opts: {
     base: 'base-1',
     phase: 'done',
   });
+}
+
+/**
+ * {@link StateStore.settleTurn} composed through `store` (a proxy of this contract): its
+ * `updateRunIf`, then its release, then the read-back, so the proxy's hooks on each (a held suspend,
+ * a holder that goes down before its release) apply to the fused write as to the separate steps.
+ */
+function composedSettleTurn(
+  store: StateStore,
+  inner: InMemoryStateStore,
+): NonNullable<StateStore['settleTurn']> {
+  return async (runId, owner, expected, patch, opts) => {
+    const applied = await store.updateRunIf(runId, expected, patch);
+    if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    let released = true;
+    if (opts.release === 'always') await store.releaseRunLock(runId, owner);
+    else if (store.releaseRunLockUnlessWakeRequested) {
+      released = await store.releaseRunLockUnlessWakeRequested(runId, owner);
+    } else await store.releaseRunLock(runId, owner);
+    const settledSeqs: number[] = [];
+    for (const seq of new Set(opts.waitSeqs ?? [])) {
+      const status = (await inner.getCheckpoint(runId, seq))?.status;
+      if (status === 'completed' || status === 'failed') settledSeqs.push(seq);
+    }
+    return { applied: true, released, settledSeqs };
+  };
+}
+
+/**
+ * {@link StateStore.beginTurn} composed through `store` (a proxy of this contract): its lease, its
+ * read, its start, then the history, so the proxy's hooks (a refused lease) apply to it.
+ */
+function composedBeginTurn(
+  store: StateStore,
+  inner: InMemoryStateStore,
+): NonNullable<StateStore['beginTurn']> {
+  return async (runId, owner, leaseUntilMs, nowMs, opts = {}) => {
+    if (!(await store.tryLockRun(runId, owner, leaseUntilMs, nowMs))) return null;
+    const run = await store.getRun(runId);
+    if (!run || opts.skipStatuses?.includes(run.status)) {
+      await store.releaseRunLock(runId, owner);
+      return null;
+    }
+    let started = false;
+    if (
+      run.status === 'pending' &&
+      opts.startWorkflows?.includes(turnStartKey(run.workflow, run.workflowVersion)) === true
+    ) {
+      const updatedAt = new Date(nowMs);
+      started = await store.updateRunIf(runId, ['pending'], { status: 'running', updatedAt });
+      if (started) {
+        run.status = 'running';
+        run.updatedAt = updatedAt;
+      } else {
+        const current = await store.getRun(runId);
+        if (!current) return null;
+        Object.assign(run, current);
+      }
+    }
+    if (opts.history !== true) return { run, started };
+    const history = await inner.listCheckpointsForReplay(runId);
+    let frontier = -1;
+    for (const cp of history) if (cp.seq > frontier) frontier = cp.seq;
+    for (const w of await inner.listSignalWaitersByRunIds([runId])) {
+      if (w.seq > frontier) frontier = w.seq;
+    }
+    return { run, started, history, frontier };
+  };
 }
 
 /** The holder/refuser failures every mid-turn case runs under (see {@link assertMidTurnChildWake}). */

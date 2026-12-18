@@ -19,12 +19,24 @@ class CountingStore extends InMemoryStateStore {
   private settled = false;
   constructor() {
     super({ roundTripMethods: true });
+    // Both lease-and-read calls (`beginTurn` when the store has it, else `tryLockRunAndGet`) count as
+    // one call; what they do inside is theirs.
     const lockAndGet = this.tryLockRunAndGet as NonNullable<InMemoryStateStore['tryLockRunAndGet']>;
     (this as { tryLockRunAndGet: typeof lockAndGet }).tryLockRunAndGet = async (...args) => {
-      this.note('tryLockRunAndGet');
+      this.note('leaseAndRead');
       this.inside += 1;
       try {
         return await lockAndGet(...args);
+      } finally {
+        this.inside -= 1;
+      }
+    };
+    const begin = this.beginTurn as NonNullable<InMemoryStateStore['beginTurn']>;
+    (this as { beginTurn: typeof begin }).beginTurn = async (...args) => {
+      this.note('leaseAndRead');
+      this.inside += 1;
+      try {
+        return await begin(...args);
       } finally {
         this.inside -= 1;
       }
@@ -90,8 +102,8 @@ describe('a run taken from the run queue', () => {
     // The turn let go of its lease (a lifecycle publish may hold its own, under another owner).
     expect(run?.lockedBy).not.toBe('me');
     // The pickup: the one lease-and-read, then the turn, which reads the run no more.
-    expect(before[0]).toBe('tryLockRunAndGet');
-    expect(before.filter((c) => c === 'tryLockRunAndGet')).toHaveLength(1);
+    expect(before[0]).toBe('leaseAndRead');
+    expect(before.filter((c) => c === 'leaseAndRead')).toHaveLength(1);
     expect(before).not.toContain('tryLockRun');
     expect(before).not.toContain('getRun');
   });
@@ -126,7 +138,7 @@ describe('a run taken from the run queue', () => {
     const before = [...store.calls];
     await engine.drain(1000);
     expect((await store.getRun('r1'))?.status).toBe('completed');
-    expect(before[0]).toBe('tryLockRunAndGet');
+    expect(before[0]).toBe('leaseAndRead');
     expect(before).not.toContain('tryLockRun');
     expect(before).not.toContain('getRun');
   });

@@ -98,6 +98,7 @@ import type {
   SearchAttributesSchema,
   Settled,
   SettledStepResult,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
@@ -110,9 +111,9 @@ import type {
   StepResult,
   StepResultSettlement,
   StepSettlement,
-  SuspendRelease,
   TerminalRunStatus,
   Transport,
+  TurnSettle,
   UpdateResult,
   UpdateValidator,
   WakeBus,
@@ -123,7 +124,7 @@ import type {
   WorkflowRun,
   WorkflowStepEvent,
 } from './interfaces.js';
-import { isNonEmptyRunScope, TERMINAL_RUN_STATUSES } from './interfaces.js';
+import { isNonEmptyRunScope, TERMINAL_RUN_STATUSES, turnStartKey } from './interfaces.js';
 import {
   chainPredecessorsOf,
   coalescedSubscribersOf,
@@ -243,6 +244,7 @@ import {
   type Compensation,
   type CtxHost,
   createWorkflowCtx,
+  HistoryFrontier,
   type StepRecord,
 } from './workflow-ctx.js';
 import type { NormalizedEventTrigger } from './workflow-events.js';
@@ -667,6 +669,19 @@ const PARENT_NOTIFY_BACKOFF_MS = 250;
 
 /** What a lifecycle publish's run lease owner carries: `<instanceId>#lifecycle#<uuid>`. */
 const LIFECYCLE_LEASE_MARK = '#lifecycle#';
+/** Statuses a turn never begins on: finished for good. */
+const FINISHED_STATUSES: readonly RunStatus[] = ['completed', 'cancelled', 'dead'];
+/** {@link FINISHED_STATUSES} plus `failed`, for a turn that is not an explicit retry. */
+const FINISHED_OR_FAILED: readonly RunStatus[] = [...FINISHED_STATUSES, 'failed'];
+
+/**
+ * The token prefix of every `ctx.waitForRun` waiter on `runId` or on the earlier runs of its
+ * continue-as-new chain (every run of a chain shares the first one's id as a prefix).
+ */
+function runWaitChainPrefix(runId: string): string {
+  const first = chainPredecessorsOf(runId)[0];
+  return first !== undefined ? `${RUN_WAIT_TOKEN_PREFIX}${first}` : runWaitPrefix(runId);
+}
 
 /**
  * When a local step's `running` checkpoint is written (see {@link WorkflowEngineDeps.trackStepStart}):
@@ -1220,12 +1235,12 @@ interface RunGate {
 
 /**
  * A turn's ask that its suspend let go of the lease in the same write (see
- * `StateStore.suspendRunReleasingLease`): the positions it waits on, and what the write did, when it
+ * `StateStore.settleTurn`): the positions it waits on, and what the write did, when it
  * did it.
  */
 interface SuspendReleaseAsk {
   waitSeqs: number[];
-  done?: SuspendRelease;
+  done?: TurnSettle;
 }
 
 /** A turn's ask that its terminal write let go of the lease too; `released` once it did. */
@@ -1420,6 +1435,12 @@ export class WorkflowEngine {
   private readonly executionLeases = new Map<string, { handedOff: boolean }>();
   /** In-process wakes armed for runs suspended on a timer (see {@link armTimerWake}). */
   private readonly timerWakes = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The history (and frontier) a turn's {@link StateStore.beginTurn} read with its lease. */
+  private readonly turnHistory = new Map<string, { history: StepCheckpoint[]; frontier: number }>();
+  /** Runs a turn's {@link StateStore.beginTurn} flipped from `pending` to `running`. */
+  private readonly turnStarted = new Set<string>();
+  /** {@link startableWorkflows}, cached until the next registration. */
+  private startKeys: string[] | undefined;
   private readonly timerWakeHorizonMs: number;
   private readonly customClock: boolean;
   private readonly wakeBus: WakeBus | undefined;
@@ -1988,19 +2009,10 @@ export class WorkflowEngine {
       try {
         // Take the lease and read the run in one round trip when the store can (and no turn of the
         // run is in flight or leased here): one statement instead of a read, a lock and a re-read.
-        const lockAndGet =
-          this.lockedForTurn.has(runId) || this.executionLeases.has(runId)
-            ? undefined
-            : this.store.tryLockRunAndGet;
-        if (lockAndGet) {
+        const leasing = this.leaseAndRead(runId, undefined);
+        if (leasing) {
           const nowMs = this.clock();
-          const locked = await lockAndGet.call(
-            this.store,
-            runId,
-            this.instanceId,
-            nowMs + this.leaseMs,
-            nowMs,
-          );
+          const locked = await leasing;
           if (locked) {
             await this.resumeLocked(locked, nowMs, handBack);
             return;
@@ -2012,7 +2024,7 @@ export class WorkflowEngine {
           await handBack(current);
           return;
         }
-        if (lockAndGet) {
+        if (leasing) {
           // Held by a lifecycle publish of the run's previous ending (a retry landing right after
           // its settle): wait for it to let go, as a turn does, then run from a read under the lease.
           if (current.lockedBy?.includes(LIFECYCLE_LEASE_MARK)) {
@@ -2066,6 +2078,8 @@ export class WorkflowEngine {
       throw err;
     } finally {
       if (this.claimedRuns.get(run.id) === run) this.claimedRuns.delete(run.id);
+      this.turnHistory.delete(run.id);
+      this.turnStarted.delete(run.id);
       // Still marked: the turn never started, so the lease taken above goes back.
       if (this.lockedForTurn.delete(run.id)) {
         await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
@@ -2445,6 +2459,7 @@ export class WorkflowEngine {
       requires: opts?.requires,
     };
     this.workflows.set(versionKey(name, version), registered);
+    this.startKeys = undefined;
     const current = this.latest.get(name);
     if (!current || isNewerVersion(version, current.version)) this.latest.set(name, registered);
     for (const entry of opts?.onEvent ?? []) {
@@ -2507,6 +2522,7 @@ export class WorkflowEngine {
     opts.executor.subscribeDecisions?.(this.decisionHandler);
     if (opts.executor.decisionTimeoutMs) this.anyDecisionTimeout = true;
     this.workflows.set(versionKey(name, version), registered);
+    this.startKeys = undefined;
     const current = this.latest.get(name);
     if (!current || isNewerVersion(version, current.version)) this.latest.set(name, registered);
   }
@@ -4222,14 +4238,14 @@ export class WorkflowEngine {
    */
   private notifyRunWaiters(runId: string, workflow: string | undefined): void {
     if (workflow?.startsWith('__')) return;
+    // The terminal write found no waiter on the chain: nothing to list ({@link sweepRunWaits} still
+    // covers a waiter that registers after it).
+    if (this.turnWaiters.get(runId)?.prefix === false) return;
     void (async () => {
       const predecessors = chainPredecessorsOf(runId);
       const targets = new Set([runId, ...predecessors]);
       // Every run of a chain shares the first one's id as a prefix.
-      const prefix =
-        predecessors[0] !== undefined
-          ? `${RUN_WAIT_TOKEN_PREFIX}${predecessors[0]}`
-          : runWaitPrefix(runId);
+      const prefix = runWaitChainPrefix(runId);
       const waiters = (await this.store.listSignalWaiters(prefix)).filter((w) =>
         targets.has(runWaitTargetOf(w) ?? ''),
       );
@@ -5442,29 +5458,93 @@ export class WorkflowEngine {
       this.claimedRuns.delete(runId);
       return this.resumeLoadedRun(claimed, runId, allowFailed);
     }
-    // Take the lease and read the run in one round trip when the store can: `execute` then finds
-    // the lease held for this turn. Not when a caller already holds it for this turn (a leased
-    // sweep) or a turn of the run is in flight here; a failed take reads the run as before.
-    const lockAndGet =
-      this.lockedForTurn.has(runId) || this.executionLeases.has(runId)
-        ? undefined
-        : this.store.tryLockRunAndGet;
-    let run: WorkflowRun | null = null;
-    if (lockAndGet) {
-      const nowMs = this.clock();
-      run = await lockAndGet.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs);
-    }
+    // Take the lease and read the run in one round trip when the store can (with `beginTurn`, also
+    // start a `pending` run and read its history): `execute` then finds the lease held for this turn.
+    // Not when a caller already holds it for this turn (a leased sweep) or a turn of the run is in
+    // flight here; a failed take reads the run as before.
+    const leasing = this.leaseAndRead(runId, allowFailed ? FINISHED_STATUSES : FINISHED_OR_FAILED);
+    const run = leasing ? await leasing : null;
     if (!run) return this.resumeLoadedRun(await this.store.getRun(runId), runId, allowFailed);
     this.lockedForTurn.add(runId);
     try {
       return await this.resumeLoadedRun(run, runId, allowFailed);
     } finally {
+      this.turnHistory.delete(runId);
+      this.turnStarted.delete(runId);
       // Still marked: the turn never started (a finished run, another namespace, a registration
       // that failed), so the lease taken above goes back.
       if (this.lockedForTurn.delete(runId)) {
         await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * Take the lease of `runId` and read the run in one round trip, when the store can and no turn of
+   * the run is in flight or leased here: {@link StateStore.beginTurn} (see {@link beginTurnFor}), or
+   * else {@link StateStore.tryLockRunAndGet}. `undefined` when neither applies (the caller takes the
+   * lease its own way); the promise resolves `null` when the lease was not taken.
+   */
+  private leaseAndRead(
+    runId: string,
+    skipStatuses: readonly RunStatus[] | undefined,
+  ): Promise<WorkflowRun | null> | undefined {
+    if (this.lockedForTurn.has(runId) || this.executionLeases.has(runId)) return undefined;
+    if (this.store.beginTurn) return this.beginTurnFor(runId, skipStatuses);
+    const lockAndGet = this.store.tryLockRunAndGet;
+    if (!lockAndGet) return undefined;
+    const nowMs = this.clock();
+    return lockAndGet.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs);
+  }
+
+  /**
+   * {@link StateStore.beginTurn} for this instance: the lease, the start of a `pending` run of a
+   * workflow it runs in-process (see {@link startableWorkflows}), and the history unless a warm
+   * sticky continuation of the run is parked here. Keeps what the turn needs for
+   * {@link runExecution}. Resolves the leased run, or `null` when the turn could not begin.
+   */
+  private async beginTurnFor(
+    runId: string,
+    skipStatuses: readonly RunStatus[] | undefined,
+  ): Promise<WorkflowRun | null> {
+    const begin = this.store.beginTurn as NonNullable<StateStore['beginTurn']>;
+    const nowMs = this.clock();
+    const start = this.startableWorkflows();
+    const turn = await begin.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs, {
+      ...(start.length ? { startWorkflows: start } : {}),
+      history: this.sticky.peek(runId) === undefined,
+      ...(skipStatuses !== undefined ? { skipStatuses } : {}),
+    });
+    if (!turn) return null;
+    if (turn.history) {
+      this.turnHistory.set(runId, {
+        history: turn.history,
+        frontier: turn.frontier ?? Number.MAX_SAFE_INTEGER,
+      });
+    }
+    if (turn.started) this.turnStarted.add(runId);
+    return turn.run;
+  }
+
+  /**
+   * The workflows whose `pending` runs {@link StateStore.beginTurn} may start for this instance: the
+   * in-process ones (`remote` workflows run elsewhere, a convention route resolves later) without a
+   * singleton gate (whose start also tags the run, see `markStarted`). None for an engine with a
+   * namespace: a run of another namespace is leased (and let go of by the namespace guard) as before,
+   * and must not be started on the way. Encoded with {@link turnStartKey}.
+   */
+  private startableWorkflows(): string[] {
+    if (this.startKeys === undefined) {
+      const keys: string[] = [];
+      if (this.namespace === undefined) {
+        for (const def of this.workflows.values()) {
+          if (def.remote || def.singleton || def.convention) continue;
+          keys.push(turnStartKey(def.name, def.version));
+        }
+      }
+      this.startKeys = keys;
+    }
+    return this.startKeys;
   }
 
   private async resumeLoadedRun(
@@ -5542,7 +5622,7 @@ export class WorkflowEngine {
 
   /**
    * {@link recheckWaitSeqs} with the settled seqs already read (by the suspend's own write, see
-   * `suspendRunReleasingLease`): the first of `seqs` that is settled re-drives the run, unless this
+   * `settleTurn`): the first of `seqs` that is settled re-drives the run, unless this
    * instance settled it (its resume queued behind the turn). Deferred and tracked the same way.
    */
   private redriveSettledWait(runId: string, seqs: number[], settledSeqs: number[]): void {
@@ -6395,20 +6475,11 @@ export class WorkflowEngine {
     // Lease and read the run in one round trip when the store can (and no turn of it is in flight
     // or leased here): the turn then starts from that read (see `claimedRuns`) instead of reading
     // the run again.
-    const lockAndGet =
-      this.lockedForTurn.has(runId) || this.executionLeases.has(runId)
-        ? undefined
-        : this.store.tryLockRunAndGet;
+    const leasing = this.leaseAndRead(runId, undefined);
     let loaded: WorkflowRun | null = null;
     let acquired: boolean;
-    if (lockAndGet) {
-      loaded = await lockAndGet.call(
-        this.store,
-        runId,
-        this.instanceId,
-        nowMs + this.leaseMs,
-        nowMs,
-      );
+    if (leasing) {
+      loaded = await leasing;
       acquired = loaded !== null;
     } else {
       acquired = await this.store.tryLockRun(runId, this.instanceId, nowMs + this.leaseMs, nowMs);
@@ -6434,6 +6505,8 @@ export class WorkflowEngine {
       .finally(() => {
         this.lockedForTurn.delete(runId);
         if (claimed && this.claimedRuns.get(runId) === claimed) this.claimedRuns.delete(runId);
+        this.turnHistory.delete(runId);
+        this.turnStarted.delete(runId);
       })
       .catch(async (err) => {
         if (err instanceof NamespaceMismatch) return null;
@@ -7204,7 +7277,10 @@ export class WorkflowEngine {
     completion: Completion<unknown>,
     childId?: string,
   ): Promise<void> {
-    let waiter: SignalWaiter | null | undefined;
+    // The terminal write found no waiter on the token: nothing to take (a waiter registered since is
+    // taken by `signal` below, which looks again before it buffers).
+    let waiter: SignalWaiter | null | undefined =
+      childId !== undefined && this.turnWaiters.get(childId)?.token === false ? null : undefined;
     for (let attempt = 1; ; attempt += 1) {
       try {
         if (waiter === undefined) waiter = await this.store.takeSignalWaiter(token);
@@ -7992,7 +8068,21 @@ export class WorkflowEngine {
       run.lockedBy === this.instanceId &&
       (run.lockedUntil ?? 0) > lockNow &&
       (lockedForTurn || (await this.proveOwnLease(run.id, lockNow)));
-    if (!reentered) {
+    // With `beginTurn`, the lease and the read under it (and the history) are one round trip.
+    const fresh =
+      !reentered && this.store.beginTurn
+        ? await this.beginTurnFor(run.id, FINISHED_STATUSES)
+        : null;
+    if (fresh) {
+      if (fresh.status === 'failed' && run.status !== 'failed' && !allowFailed) {
+        // Failed by another turn since `run` was read: only an explicit retry runs a failed run.
+        this.turnHistory.delete(run.id);
+        this.turnStarted.delete(run.id);
+        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+        return { runId: run.id, status: fresh.status, output: fresh.output, error: fresh.error };
+      }
+      Object.assign(run, fresh);
+    } else if (!reentered) {
       if (!(await this.lockRunPastLifecyclePublish(run.id, lockNow))) {
         // Stamped even while draining: the durable request is what keeps a refused wake alive when
         // this instance goes away right after refusing it (drain waits for the write).
@@ -8029,6 +8119,9 @@ export class WorkflowEngine {
     this.turnServedWakes.set(run.id, served);
     this.turnSettledFans.set(run.id, new Map());
     if (run.wakeRequestedAt !== undefined) {
+      // The history `beginTurn` read predates this clear: the turn reads it again after it, so a
+      // wake whose stamp the clear erases is in what the turn reads.
+      this.turnHistory.delete(run.id);
       await this.store.updateRun(run.id, { wakeRequestedAt: undefined });
       for (const kept of await this.store
         .listBufferedEvents(wakeRequestName(run.id), WAKE_REQUEST_SCAN)
@@ -8082,7 +8175,13 @@ export class WorkflowEngine {
         this.trackEffect(this.singletons.wakeNext(run));
       }
       // A finished run takes no more turns: the reasons kept for one are spent.
-      if (isTerminalRun(result.status)) this.trackEffect(this.dropWakeReasons(run.id));
+      // None were kept when its terminal write found no wake ever requested and this turn served none.
+      if (
+        isTerminalRun(result.status) &&
+        (this.turnWoken.get(run.id) !== false || served.size > 0)
+      ) {
+        this.trackEffect(this.dropWakeReasons(run.id));
+      }
       return result;
     } finally {
       clearInterval(renew);
@@ -8090,6 +8189,8 @@ export class WorkflowEngine {
       if (this.executionLeases.get(run.id) === lease) this.executionLeases.delete(run.id);
       if (this.turnServedWakes.get(run.id) === served) this.turnServedWakes.delete(run.id);
       this.turnSettledFans.delete(run.id);
+      this.turnWoken.delete(run.id);
+      this.turnWaiters.delete(run.id);
     }
   }
 
@@ -8387,16 +8488,13 @@ export class WorkflowEngine {
       updatedAt: stamp,
     });
     // A turn's own suspend lets go of its lease and re-checks what it waits on in the same write when
-    // the store can (see `suspendRunReleasingLease`); `release.done` tells the turn it happened.
+    // the store can (see `StateStore.settleTurn`); `release.done` tells the turn it happened.
     const combined =
-      release && this.store.suspendRunReleasingLease
-        ? await this.store.suspendRunReleasingLease(
-            run.id,
-            SETTLE_ELIGIBLE_STATUSES,
-            patch,
-            this.instanceId,
-            release.waitSeqs,
-          )
+      release && this.store.settleTurn
+        ? await this.store.settleTurn(run.id, this.instanceId, SETTLE_ELIGIBLE_STATUSES, patch, {
+            release: 'unlessWakeRequested',
+            ...(release.waitSeqs.length ? { waitSeqs: release.waitSeqs } : {}),
+          })
         : undefined;
     const applied = combined
       ? combined.applied
@@ -8423,8 +8521,10 @@ export class WorkflowEngine {
 
   /**
    * A turn's terminal write: {@link StateStore.updateRunIf}, or, when the turn asked for it
-   * (`release`) and the store can, the same write letting go of this instance's lease
-   * ({@link StateStore.settleRunReleasingLease}); `release.released` then says the lease went.
+   * (`release`) and the store can, {@link StateStore.settleTurn}: the same write letting go of this
+   * instance's lease (`release.released` then says the lease went), and answering whether the run
+   * was ever asked for a wake and whether a waiter of its completion exists (the settle's notify skips
+   * the lookups the answer makes needless).
    */
   private writeTerminal(
     runId: string,
@@ -8432,9 +8532,8 @@ export class WorkflowEngine {
     patch: Partial<WorkflowRun>,
     release: TerminalReleaseAsk | undefined,
   ): Promise<boolean> {
-    const settle = release ? this.store.settleRunReleasingLease : undefined;
-    if (!settle || !release) return this.store.updateRunIf(runId, expected, patch);
-    return this.writeTerminalReleasing(runId, expected, patch, release, settle);
+    if (!release || !this.store.settleTurn) return this.store.updateRunIf(runId, expected, patch);
+    return this.writeTerminalReleasing(runId, expected, patch, release);
   }
 
   private async writeTerminalReleasing(
@@ -8442,18 +8541,38 @@ export class WorkflowEngine {
     expected: RunStatus[],
     patch: Partial<WorkflowRun>,
     release: TerminalReleaseAsk,
-    settle: NonNullable<StateStore['settleRunReleasingLease']>,
   ): Promise<boolean> {
-    const done = await settle.call(this.store, runId, expected, patch, this.instanceId);
-    if (!done) return this.store.updateRunIf(runId, expected, patch);
+    const done = await (this.store.settleTurn as NonNullable<StateStore['settleTurn']>).call(
+      this.store,
+      runId,
+      this.instanceId,
+      expected,
+      patch,
+      {
+        release: 'always',
+        waiterProbe: { token: `${CHILD_TOKEN_PREFIX}${runId}`, prefix: runWaitChainPrefix(runId) },
+      },
+    );
+    if (!done.applied) return false;
+    if (done.waiters) this.turnWaiters.set(runId, done.waiters);
+    if (done.woken !== undefined) this.turnWoken.set(runId, done.woken);
     if (done.released) {
       release.released = true;
       // A lease given away on purpose: its renewals stop, and a failing one is not a takeover.
       const lease = this.executionLeases.get(runId);
       if (lease) lease.handedOff = true;
     }
-    return done.applied;
+    return true;
   }
+
+  /**
+   * What a run's terminal write found of the waiters its settle notifies (see
+   * {@link SettleTurnOptions.waiterProbe}): none means the notify needs no lookup. Kept for the
+   * turn that wrote it (cleared when the turn ends).
+   */
+  private readonly turnWaiters = new Map<string, { token: boolean; prefix: boolean }>();
+  /** Whether a run's terminal write found a wake ever requested (see {@link TurnSettle.woken}). */
+  private readonly turnWoken = new Map<string, boolean>();
 
   /**
    * Runs whose terminal write left their lifecycle owed set unresolved (see
@@ -9755,9 +9874,11 @@ export class WorkflowEngine {
   ): Promise<RunResult> {
     // First execution of an enqueued run: mark it running and announce the start, BEFORE the singleton
     // gate, so an admitted run's body never starts while it still reads `pending`. A resumed run is
-    // already past `pending`, so this fires exactly once.
-    if (run.status === 'pending') {
-      if (!(await this.markStarted(run, registered?.singleton !== undefined))) {
+    // already past `pending`, so this fires exactly once. `beginTurn` may have started it already (see
+    // `startableWorkflows`): announce that start too.
+    const startedByTurn = this.turnStarted.delete(run.id);
+    if (run.status === 'pending' || startedByTurn) {
+      if (!startedByTurn && !(await this.markStarted(run, registered?.singleton !== undefined))) {
         // No longer `pending` (cancelled or deleted since it was read): nothing to run.
         await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
         return await this.echoCurrentStatus(run.id);
@@ -9797,9 +9918,14 @@ export class WorkflowEngine {
     // this resume wakes on, or one written later in this same execution) is absent from the map, and
     // the ctx falls back to the live store for any absent seq — so replay semantics are unchanged.
     // A warm continuation already replayed its prefix: it reads only what lies past its park point.
-    const snapshot = cont ? [] : await this.replayCheckpoints(run.id);
+    // The history `beginTurn` read with the lease, when it did: what the turn replays from, and its
+    // frontier (see `HistoryFrontier`), past which the body's reads cost nothing.
+    const prefetched = this.turnHistory.get(run.id);
+    this.turnHistory.delete(run.id);
+    const snapshot = cont ? [] : (prefetched?.history ?? (await this.replayCheckpoints(run.id)));
     const replay = cont ? cont.replay : new Map<number, StepCheckpoint>();
     for (const cp of snapshot) replay.set(cp.seq, cp);
+    const frontier = !cont && prefetched ? new HistoryFrontier(prefetched.frontier) : undefined;
     if (!cont && stickyOk) {
       cont = new StickyContinuation(run.id, fn, run.workflowVersion, compensations, replay, (c) =>
         this.sticky.evict(c.runId),
@@ -9817,7 +9943,7 @@ export class WorkflowEngine {
     const ctx = warm
       ? undefined
       : createWorkflowCtx(
-          this.ctxHostFor(replay, run.namespace, cont, true),
+          this.ctxHostFor(replay, run.namespace, cont, true, frontier),
           run.id,
           compensations,
           run.workflow,
@@ -10341,11 +10467,13 @@ export class WorkflowEngine {
     runNamespace?: string | undefined,
     sticky?: StickyContinuation,
     replayComplete = false,
+    frontier?: HistoryFrontier,
   ): CtxHost {
     return {
       store: this.store,
       replay,
       replayComplete: replay !== undefined && replayComplete,
+      frontier,
       sticky,
       clock: this.clock,
       stepSignal: this.drainAbort.signal,

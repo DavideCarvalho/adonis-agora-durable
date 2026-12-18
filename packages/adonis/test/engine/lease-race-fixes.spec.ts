@@ -80,7 +80,11 @@ describe('lease races around a turn start', () => {
   });
 
   it('runs a failed run on an explicit retry whose first read predates the failure', async () => {
+    // The default store (no fused turn steps): the stale read is the turn's own first read.
     class StaleReadStore extends InMemoryStateStore {
+      constructor() {
+        super({ roundTripMethods: false });
+      }
       stale: WorkflowRun | undefined;
       override async getRun(runId: string): Promise<WorkflowRun | null> {
         const s = this.stale;
@@ -102,7 +106,11 @@ describe('lease races around a turn start', () => {
   });
 
   it('reports, not runs, a run another turn finished since an implicit wake read it', async () => {
+    // The default store (no fused turn steps): the stale read is the turn's own first read.
     class StaleReadStore extends InMemoryStateStore {
+      constructor() {
+        super({ roundTripMethods: false });
+      }
       stale: WorkflowRun | undefined;
       override async getRun(runId: string): Promise<WorkflowRun | null> {
         const s = this.stale;

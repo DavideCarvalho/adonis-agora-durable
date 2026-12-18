@@ -7,7 +7,7 @@ import { LucidStateStore } from '../../../src/stores/lucid.js';
 import { dbBackends } from '../../support/backends.js';
 
 /**
- * `suspendRunReleasingLease`: a suspending turn's status write, its lease release (unless a wake asked
+ * `settleTurn` for a suspend (`release: 'unlessWakeRequested'`): a suspending turn's status write, its lease release (unless a wake asked
  * for another turn) and its re-check of what it waits on. One statement on Postgres and SQLite (UPDATE
  * … RETURNING); on MySQL, which has no RETURNING, the UPDATE and one read after it.
  */
@@ -47,7 +47,10 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
   it('is one statement (two on MySQL, which has no RETURNING)', async () => {
     const s = await store();
     await s.hasSignalWaiter('r1', 'warm'); // a first statement, so the column probes are done
-    await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', []);
+    await s.settleTurn('r1', 'me', ['running'], suspend, {
+      release: 'unlessWakeRequested',
+      waitSeqs: [],
+    });
     await s.updateRun('r1', { status: 'running' });
     expect(await s.tryLockRun('r1', 'me', 10_000, 0)).toBe(true);
     const db = opened.at(-1) as Database;
@@ -56,7 +59,10 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
     const onQuery = (q: { sql: string }) => sent.push(q.sql);
     client.on('query', onQuery);
     try {
-      const done = await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', [0]);
+      const done = await s.settleTurn('r1', 'me', ['running'], suspend, {
+        release: 'unlessWakeRequested',
+        waitSeqs: [0],
+      });
       expect(done).toEqual({ applied: true, released: true, settledSeqs: [] });
     } finally {
       client.off('query', onQuery);
@@ -81,7 +87,10 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
     await s.saveCheckpoint(cp(0, 'completed'));
     await s.saveCheckpoint(cp(1, 'pending'));
     await s.saveCheckpoint(cp(2, 'failed'));
-    const done = await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', [1, 2, 3]);
+    const done = await s.settleTurn('r1', 'me', ['running'], suspend, {
+      release: 'unlessWakeRequested',
+      waitSeqs: [1, 2, 3],
+    });
     expect(done).toEqual({ applied: true, released: true, settledSeqs: [2] });
     const r = await s.getRun('r1');
     expect(r?.status).toBe('suspended');
@@ -93,7 +102,10 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
   it('keeps the lease while a wake asks for another turn', async () => {
     const s = await store();
     await s.updateRun('r1', { wakeRequestedAt: 123 });
-    const done = await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', []);
+    const done = await s.settleTurn('r1', 'me', ['running'], suspend, {
+      release: 'unlessWakeRequested',
+      waitSeqs: [],
+    });
     expect(done).toEqual({ applied: true, released: false, settledSeqs: [] });
     const r = await s.getRun('r1');
     expect(r?.status).toBe('suspended');
@@ -105,7 +117,10 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
 
   it("writes the suspend but leaves another owner's lease alone", async () => {
     const s = await store();
-    const done = await s.suspendRunReleasingLease('r1', ['running'], suspend, 'stale', []);
+    const done = await s.settleTurn('r1', 'stale', ['running'], suspend, {
+      release: 'unlessWakeRequested',
+      waitSeqs: [],
+    });
     expect(done).toEqual({ applied: true, released: true, settledSeqs: [] });
     const r = await s.getRun('r1');
     expect(r?.status).toBe('suspended');
@@ -115,22 +130,14 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
   it('writes nothing and keeps the lease when the status guard does not match', async () => {
     const s = await store();
     await s.updateRun('r1', { status: 'cancelled' });
-    const done = await s.suspendRunReleasingLease('r1', ['running'], suspend, 'me', [0]);
+    const done = await s.settleTurn('r1', 'me', ['running'], suspend, {
+      release: 'unlessWakeRequested',
+      waitSeqs: [0],
+    });
     expect(done).toEqual({ applied: false, released: false, settledSeqs: [] });
     const r = await s.getRun('r1');
     expect(r?.status).toBe('cancelled');
     expect(r?.lockedBy).toBe('me');
-  });
-
-  it('declines a patch that is terminal or touches the lease itself', async () => {
-    const s = await store();
-    expect(
-      await s.suspendRunReleasingLease('r1', ['running'], { status: 'completed' }, 'me', []),
-    ).toBeUndefined();
-    expect(
-      await s.suspendRunReleasingLease('r1', ['running'], { ...suspend, lockedBy: 'x' }, 'me', []),
-    ).toBeUndefined();
-    expect((await s.getRun('r1'))?.status).toBe('running');
   });
 
   it('is forwarded by the codec store', async () => {
@@ -139,7 +146,9 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) =
       encode: (v: unknown) => v,
       decode: (v: unknown) => v,
     } as never);
-    const done = await codec.suspendRunReleasingLease?.('r1', ['running'], suspend, 'me', []);
+    const done = await codec.settleTurn?.('r1', 'me', ['running'], suspend, {
+      release: 'unlessWakeRequested',
+    });
     expect(done).toEqual({ applied: true, released: true, settledSeqs: [] });
   });
 });

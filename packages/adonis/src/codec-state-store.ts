@@ -1,4 +1,5 @@
 import type {
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointQuery,
   CheckpointStat,
@@ -13,12 +14,14 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
-  SuspendRelease,
+  TurnSettle,
+  TurnStart,
   WorkflowRun,
 } from './interfaces.js';
 import { scanRunValueFacets } from './run-value-facets.js';
@@ -98,20 +101,21 @@ export class CodecStateStore implements StateStore {
   /** Forwarded verbatim — a lease carries no payload. Bound only when the inner store has it. */
   readonly releaseRunLockUnlessWakeRequested?: (runId: string, owner: string) => Promise<boolean>;
   /** Encodes the patch like {@link updateRunIf}. Bound only when the inner store has it. */
-  readonly settleRunReleasingLease?: (
+  readonly settleTurn?: (
     runId: string,
+    owner: string,
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
-    owner: string,
-  ) => Promise<{ applied: boolean; released: boolean } | undefined>;
-  /** Encodes the patch like {@link updateRunIf}. Bound only when the inner store has it. */
-  readonly suspendRunReleasingLease?: (
+    opts: SettleTurnOptions,
+  ) => Promise<TurnSettle>;
+  /** Decodes the run and its history like {@link getRun}. Bound only when the inner store has it. */
+  readonly beginTurn?: (
     runId: string,
-    expectedStatuses: RunStatus[],
-    patch: Partial<WorkflowRun>,
     owner: string,
-    waitSeqs: number[],
-  ) => Promise<SuspendRelease | undefined>;
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ) => Promise<TurnStart | null>;
   /** Encodes each checkpoint like {@link saveCheckpoint}. Bound only when the inner store has it. */
   readonly saveCheckpointsIfPending?: (checkpoints: StepCheckpoint[]) => Promise<boolean[]>;
   /** Forwarded verbatim — a lease deadline carries no payload. Bound only when the inner store has
@@ -247,22 +251,22 @@ export class CodecStateStore implements StateStore {
       this.releaseRunLockUnlessWakeRequested = (runId, owner) =>
         releaseUnlessWake.call(inner, runId, owner);
     }
-    const settleReleasing = inner.settleRunReleasingLease;
-    if (settleReleasing) {
-      this.settleRunReleasingLease = (runId, expectedStatuses, patch, owner) =>
-        settleReleasing.call(inner, runId, expectedStatuses, this.encRunPatch(patch), owner);
+    const settleTurn = inner.settleTurn;
+    if (settleTurn) {
+      this.settleTurn = (runId, owner, expectedStatuses, patch, opts) =>
+        settleTurn.call(inner, runId, owner, expectedStatuses, this.encRunPatch(patch), opts);
     }
-    const suspendReleasing = inner.suspendRunReleasingLease;
-    if (suspendReleasing) {
-      this.suspendRunReleasingLease = (runId, expectedStatuses, patch, owner, waitSeqs) =>
-        suspendReleasing.call(
-          inner,
-          runId,
-          expectedStatuses,
-          this.encRunPatch(patch),
-          owner,
-          waitSeqs,
-        );
+    const beginTurn = inner.beginTurn;
+    if (beginTurn) {
+      this.beginTurn = async (runId, owner, leaseUntilMs, nowMs, opts) => {
+        const turn = await beginTurn.call(inner, runId, owner, leaseUntilMs, nowMs, opts);
+        if (!turn) return null;
+        return {
+          ...turn,
+          run: this.decRun(turn.run) as WorkflowRun,
+          ...(turn.history ? { history: turn.history.map((cp) => this.decCp(cp)) } : {}),
+        };
+      };
     }
     const saveIfPending = inner.saveCheckpointIfPending;
     if (saveIfPending) {

@@ -7,6 +7,7 @@ import type {
 import { RunAlreadyExistsError } from '../errors.js';
 import type {
   AttributeFilter,
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointNameKind,
   CheckpointQuery,
@@ -22,16 +23,18 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
-  SuspendRelease,
+  TurnSettle,
+  TurnStart,
   WakeBus,
   WorkflowRun,
 } from '../interfaces.js';
-import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES } from '../interfaces.js';
+import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES, turnStartKey } from '../interfaces.js';
 import { namespaceFilterValues, normalizeNamespace } from '../namespaces.js';
 import { mergeRunFacetRows } from '../run-facets.js';
 import { runPageWindow } from '../run-pagination.js';
@@ -385,7 +388,7 @@ export class LucidStateStore implements StateStore {
   }
 
   async updateRun(runId: string, patch: Partial<WorkflowRun>): Promise<void> {
-    if ((await this.settleTerminallyHot(runId, undefined, patch)) === true) return;
+    if (await this.settleTerminallyHot(runId, undefined, patch)) return;
     const hot = this.hotFor(patch);
     if (hot) {
       const row = await this.releaseSlot(this.client(), runId, patch);
@@ -412,7 +415,7 @@ export class LucidStateStore implements StateStore {
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
   ): Promise<boolean> {
-    if ((await this.settleTerminallyHot(runId, expectedStatuses, patch)) === true) return true;
+    if (await this.settleTerminallyHot(runId, expectedStatuses, patch)) return true;
     return this.updateRunIfGeneral(runId, expectedStatuses, patch);
   }
 
@@ -484,7 +487,8 @@ export class LucidStateStore implements StateStore {
     expectedStatuses: RunStatus[] | undefined,
     patch: Partial<WorkflowRun>,
     owner?: string,
-  ): Promise<true | undefined> {
+    extras?: { probe?: { token: string; prefix: string } | undefined; woken: boolean },
+  ): Promise<TerminalWrite | undefined> {
     if (!settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
     const hot = this.hot();
     if (!hot && !this.oneStatementDialect()) return undefined;
@@ -524,38 +528,143 @@ export class LucidStateStore implements StateStore {
           'locked_by',
         ]);
       }
-      return rowsAffected(await q.update(values)) === 1 ? true : undefined;
+      return rowsAffected(await q.update(values)) === 1 ? {} : undefined;
     }
-    const { count } = await hot.run(
-      this.sql.settleRun(keys, expectedStatuses !== undefined, !ownTags, owner !== undefined),
-      [
-        ...keys.map((k) => row[k]),
-        ...(owner !== undefined ? [owner, owner] : []),
-        runId,
-        ...(expectedStatuses !== undefined ? [expectedStatuses] : []),
-      ],
+    const sql = this.sql.settleRun(
+      keys,
+      expectedStatuses !== undefined,
+      !ownTags,
+      owner !== undefined,
     );
-    return count === 1 ? true : undefined;
+    const binds = [
+      ...keys.map((k) => row[k]),
+      ...(owner !== undefined ? [owner, owner] : []),
+      runId,
+      ...(expectedStatuses !== undefined ? [expectedStatuses] : []),
+    ];
+    const probe = extras?.probe;
+    const woken = extras?.woken === true && (await this.hasWakeMarkerColumn());
+    if (!probe && !woken) {
+      return (await hot.run(sql, binds)).count === 1 ? {} : undefined;
+    }
+    if (hot.dialect === 'mysql') {
+      // No RETURNING: the write, then one read of what the settle notifies.
+      if ((await hot.run(sql, binds)).count !== 1) return undefined;
+      return this.readTerminalExtras(hot, runId, probe, woken);
+    }
+    // Postgres and SQLite: read back in the same statement (RETURNING sees the written row).
+    const waiters = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
+    const returning = [
+      woken ? `("wake_requested_at" is not null) as "woken"` : `null as "woken"`,
+      ...(probe
+        ? hot.dialect === 'postgres'
+          ? [
+              `exists(select 1 from ${waiters} as w where w."token" = ?) as "w_token"`,
+              `exists(select 1 from ${waiters} as w where w."token" like ? escape '!') as "w_prefix"`,
+            ]
+          : // SQLite's LIKE ignores case: a byte-wise range instead.
+            [
+              `exists(select 1 from ${waiters} as w where w."token" = ?) as "w_token"`,
+              `exists(select 1 from ${waiters} as w where w."token" >= ? and w."token" < ?) as "w_prefix"`,
+            ]
+        : []),
+    ].join(', ');
+    const rows = await hot.rows(`${sql} returning ${returning}`, [
+      ...binds,
+      ...(probe
+        ? hot.dialect === 'postgres'
+          ? [probe.token, `${escapeLike(probe.prefix)}%`]
+          : [probe.token, probe.prefix, `${probe.prefix}${String.fromCodePoint(0x10ffff)}`]
+        : []),
+    ]);
+    const got = rows[0];
+    if (!got) return undefined;
+    return {
+      ...(woken ? { woken: truthy(got.woken) } : {}),
+      ...(probe ? { waiters: { token: truthy(got.w_token), prefix: truthy(got.w_prefix) } } : {}),
+    };
   }
 
-  async settleRunReleasingLease(
+  /** What a terminal settle notifies, read after its write (MySQL, no RETURNING). */
+  private async readTerminalExtras(
+    hot: LucidPgHotPath,
     runId: string,
+    probe: { token: string; prefix: string } | undefined,
+    woken: boolean,
+  ): Promise<TerminalWrite> {
+    const waiters = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
+    const runs = quotedTable(this.schema, DURABLE_TABLES.runs);
+    const cols = [
+      ...(probe
+        ? [
+            `exists(select 1 from ${waiters} as w where w."token" = ?) as "w_token"`,
+            `exists(select 1 from ${waiters} as w where w."token" like ? escape '!') as "w_prefix"`,
+          ]
+        : []),
+      woken
+        ? `(select "wake_requested_at" is not null from ${runs} where "id" = ?) as "woken"`
+        : `null as "woken"`,
+    ].join(', ');
+    const [got] = await hot.rows(`select ${cols}`, [
+      ...(probe ? [probe.token, `${escapeLike(probe.prefix)}%`] : []),
+      ...(woken ? [runId] : []),
+    ]);
+    return {
+      ...(woken ? { woken: truthy(got?.woken) } : {}),
+      ...(probe ? { waiters: { token: truthy(got?.w_token), prefix: truthy(got?.w_prefix) } } : {}),
+    };
+  }
+
+  async settleTurn(
+    runId: string,
+    owner: string,
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
-    owner: string,
-  ): Promise<{ applied: boolean; released: boolean } | undefined> {
-    if (!settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
-    if (!this.hot() && !this.oneStatementDialect()) return undefined;
-    if ('lockedBy' in patch || 'lockedUntil' in patch) return undefined;
-    if (await this.settleTerminallyHot(runId, expectedStatuses, patch, owner)) {
-      return { applied: true, released: true };
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle> {
+    const waitSeqs = [...new Set(opts.waitSeqs ?? [])];
+    const oneStatement =
+      !('searchAttributes' in patch) &&
+      !('lockedBy' in patch) &&
+      !('lockedUntil' in patch) &&
+      (this.hot() !== undefined || this.oneStatementDialect() !== undefined);
+    if (oneStatement && opts.release === 'always' && settlesTerminally(patch)) {
+      const done = await this.settleTerminallyHot(runId, expectedStatuses, patch, owner, {
+        probe: opts.waiterProbe,
+        woken: true,
+      });
+      if (done) {
+        return {
+          applied: true,
+          released: true,
+          settledSeqs: await this.settledAmong(runId, waitSeqs),
+          ...done,
+        };
+      }
+    } else if (oneStatement && opts.release === 'unlessWakeRequested') {
+      const done = await this.suspendTurnReleasing(runId, expectedStatuses, patch, owner, waitSeqs);
+      if (done) return done;
     }
-    // No match on the one-statement path (a singleton slot to release, the status guard, no row):
-    // the general path decides, and the lease is the caller's to let go of.
-    return {
-      applied: await this.updateRunIfGeneral(runId, expectedStatuses, patch),
-      released: false,
-    };
+    // Composed, as the engine does without the method: the outcome (deciding the status and
+    // releasing a singleton slot as `updateRunIf` does), then the release, then the read-back.
+    const applied = await this.updateRunIfGeneral(runId, expectedStatuses, patch);
+    if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    let released = true;
+    if (opts.release === 'always') await this.releaseRunLock(runId, owner);
+    else released = await this.releaseRunLockUnlessWakeRequested(runId, owner);
+    return { applied, released, settledSeqs: await this.settledAmong(runId, waitSeqs) };
+  }
+
+  /** The seqs among `seqs` of `runId` whose checkpoint is settled (`completed` or `failed`). */
+  private async settledAmong(runId: string, seqs: number[]): Promise<number[]> {
+    if (seqs.length === 0) return [];
+    const rows = (await this.client()
+      .from(this.t.checkpoints)
+      .where('run_id', runId)
+      .whereIn('seq', seqs)
+      .whereIn('status', ['completed', 'failed'])
+      .select('seq')) as Array<{ seq: number | string }>;
+    return rows.map((r) => Number(r.seq)).sort((x, y) => x - y);
   }
 
   /**
@@ -1290,6 +1399,157 @@ export class LucidStateStore implements StateStore {
     return rowsAffected(affected) === 1;
   }
 
+  async beginTurn(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts: BeginTurnOptions = {},
+  ): Promise<TurnStart | null> {
+    const start = [...(opts.startWorkflows ?? [])];
+    const skip = [...(opts.skipStatuses ?? [])];
+    const withHistory = opts.history === true;
+    const scope =
+      this.scopeNamespace === undefined ? undefined : namespaceFilterValues(this.scopeNamespace);
+    const hot = this.hot();
+    if (hot?.dialect === 'postgres') {
+      // One statement: the lease's compare-and-set, the start, and the history read. The history
+      // subqueries see the statement's snapshot, taken before the lease; a write committed after it
+      // either finds the lease held (and stamps a wake request the turn's release sees) or is not
+      // this run's to make.
+      const sql = await this.hotReads(hot);
+      const rows = await hot.rows(scope === undefined ? sql.beginTurn : sql.beginTurnScoped, [
+        runId,
+        owner,
+        leaseUntilMs,
+        start,
+        start,
+        nowMs,
+        nowMs,
+        skip,
+        ...(scope === undefined ? [] : [scope]),
+        withHistory,
+        withHistory,
+      ]);
+      const row = rows[0];
+      if (!row) return null;
+      if (!withHistory) return turnStartOf(row, row.prev_status, undefined, undefined);
+      const raw = row.history;
+      const list = (typeof raw === 'string' ? JSON.parse(raw) : (raw ?? [])) as CheckpointRow[];
+      const frontier = row.frontier == null ? -1 : Number(row.frontier);
+      return turnStartOf(row, row.prev_status, list.map(rowToCheckpoint), frontier);
+    }
+    if (hot?.dialect === 'sqlite') {
+      // One BEGIN IMMEDIATE transaction, run synchronously on the one connection (one commit).
+      const cols = (await this.hotReads(hot)).runCols;
+      const runs = quotedTable(this.schema, DURABLE_TABLES.runs);
+      const checkpoints = quotedTable(this.schema, DURABLE_TABLES.checkpoints);
+      const waiters = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
+      const list = (xs: unknown[]) => xs.map(() => '?').join(', ');
+      const starts = start.length
+        ? `"status" = 'pending' and ("workflow" || char(31) || "workflow_version") in (${list(start)})`
+        : '0';
+      const update = `update ${runs} set "locked_by" = ?, "locked_until" = ?, "updated_at" = case when ${starts} then ? else "updated_at" end, "status" = case when ${starts} then 'running' else "status" end where "id" = ? and ("locked_until" is null or "locked_until" <= ?)${skip.length ? ` and "status" not in (${list(skip)})` : ''}${scope !== undefined ? ` and "namespace" in (${list(scope)})` : ''} returning ${cols}`;
+      const historySql = `select ${CHECKPOINT_LIST}, case when "status" = 'completed' then null else "input" end as "input" from ${checkpoints} where "run_id" = ? order by "seq" asc`;
+      const waiterSql = `select max("seq") as "seq" from ${waiters} where "run_id" = ?`;
+      return hot.sqliteTransaction((exec) => {
+        const before = exec(`select "status" from ${runs} where "id" = ?`, [runId]) as Record<
+          string,
+          unknown
+        >[];
+        const rows = exec(update, [
+          owner,
+          leaseUntilMs,
+          ...start,
+          nowMs,
+          ...start,
+          runId,
+          nowMs,
+          ...skip,
+          ...(scope ?? []),
+        ]) as Record<string, unknown>[];
+        const row = rows[0];
+        if (!row) return null;
+        if (!withHistory) return turnStartOf(row, before[0]?.status, undefined, undefined);
+        const cps = (exec(historySql, [runId]) as unknown as CheckpointRow[]).map(rowToCheckpoint);
+        const waiter = (exec(waiterSql, [runId]) as Record<string, unknown>[])[0]?.seq;
+        return turnStartOf(row, before[0]?.status, cps, frontierOf(cps, waiter));
+      });
+    }
+    if (hot?.dialect === 'mysql') {
+      // No RETURNING: the lease's compare-and-set and the start as one UPDATE — whether it starts the
+      // run is computed first (MySQL assigns left to right, each seeing the ones before) and handed
+      // back through `LAST_INSERT_ID(expr)` — then the run (with its waiter frontier) and its history.
+      const runs = quotedTable(this.schema, DURABLE_TABLES.runs);
+      const waiters = quotedTable(this.schema, DURABLE_TABLES.signalWaiters);
+      const list = (xs: unknown[]) => xs.map(() => '?').join(', ');
+      const starts = start.length
+        ? `"status" = 'pending' and concat("workflow", char(31), "workflow_version") in (${list(start)})`
+        : 'false';
+      const locked = await hot.run(
+        `update ${runs} set "locked_until" = if(last_insert_id(case when ${starts} then 1 else 0 end) >= 0, ?, ?), "locked_by" = ?, "updated_at" = case when ${starts} then ? else "updated_at" end, "status" = case when ${starts} then 'running' else "status" end where "id" = ? and ("locked_until" is null or "locked_until" <= ?)${skip.length ? ` and "status" not in (${list(skip)})` : ''}${scope !== undefined ? ` and "namespace" in (${list(scope)})` : ''}`,
+        [
+          ...start,
+          leaseUntilMs,
+          leaseUntilMs,
+          owner,
+          ...start,
+          nowMs,
+          ...start,
+          runId,
+          nowMs,
+          ...skip,
+          ...(scope ?? []),
+        ],
+      );
+      if (locked.count === 0) return null;
+      const started = Number(locked.insertId ?? 0) === 1;
+      const cols = (await this.hotReads(hot)).runCols;
+      const rows = await hot.rows(
+        `select ${cols}${withHistory ? `, (select max(w."seq") from ${waiters} as w where w."run_id" = ?) as "waiter_seq"` : ''} from ${runs} where "id" = ?`,
+        withHistory ? [runId, runId] : [runId],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      const run = rowToRun(row as unknown as RunRow);
+      if (!withHistory) return { run, started };
+      const history = await this.listCheckpointsForReplay(runId);
+      return { run, started, history, frontier: frontierOf(history, row.waiter_seq) };
+    }
+    // Other drivers (and a transaction): the same steps as separate statements, the lease first, so
+    // everything read after it is read under it.
+    if (!(await this.tryLockRun(runId, owner, leaseUntilMs, nowMs))) return null;
+    const run = await this.getRun(runId);
+    if (!run || skip.includes(run.status)) {
+      await this.releaseRunLock(runId, owner);
+      return null;
+    }
+    let started = false;
+    if (
+      run.status === 'pending' &&
+      start.includes(turnStartKey(run.workflow, run.workflowVersion))
+    ) {
+      const updatedAt = new Date(nowMs);
+      started = await this.updateRunIf(runId, ['pending'], { status: 'running', updatedAt });
+      if (started) {
+        run.status = 'running';
+        run.updatedAt = updatedAt;
+      } else {
+        const current = await this.getRun(runId);
+        if (!current) return null;
+        Object.assign(run, current);
+      }
+    }
+    if (!withHistory) return { run, started };
+    const history = await this.listCheckpointsForReplay(runId);
+    const waiter = (await this.client()
+      .from(this.t.signalWaiters)
+      .where('run_id', runId)
+      .max('seq as seq')
+      .first()) as { seq: number | string | null } | null;
+    return { run, started, history, frontier: frontierOf(history, waiter?.seq) };
+  }
+
   async tryLockRunAndGet(
     runId: string,
     owner: string,
@@ -1365,13 +1625,18 @@ export class LucidStateStore implements StateStore {
     await q.update({ locked_by: null, locked_until: null });
   }
 
-  async suspendRunReleasingLease(
+  /**
+   * A suspend's settle in one statement where the dialect allows (see {@link settleTurn}): the
+   * outcome, the release unless a wake was requested, and the settled `waitSeqs`; `undefined` when
+   * this path does not apply (the caller composes it).
+   */
+  private async suspendTurnReleasing(
     runId: string,
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
     owner: string,
     waitSeqs: number[],
-  ): Promise<SuspendRelease | undefined> {
+  ): Promise<TurnSettle | undefined> {
     if (settlesTerminally(patch) || 'searchAttributes' in patch) return undefined;
     const found = this.hot();
     const hot = found?.dialect === 'postgres' ? found : undefined;
@@ -1412,7 +1677,7 @@ export class LucidStateStore implements StateStore {
   }
 
   /**
-   * {@link suspendRunReleasingLease} off the Postgres hot path. SQLite: the same one UPDATE …
+   * {@link suspendTurnReleasing} off the Postgres hot path. SQLite: the same one UPDATE …
    * RETURNING. MySQL has no RETURNING: the UPDATE (the release decided in its SET, as on the others),
    * then one read of whose lease it is now and of the settled wait seqs, after the release as the
    * engine's separate re-check was: two statements instead of three.
@@ -1424,7 +1689,7 @@ export class LucidStateStore implements StateStore {
     row: Record<string, unknown>,
     owner: string,
     waitSeqs: number[],
-  ): Promise<SuspendRelease> {
+  ): Promise<TurnSettle> {
     const client = this.client();
     const keys = Object.keys(row);
     const mine = '?? = ? and ?? is null';
@@ -2610,6 +2875,11 @@ interface HotReads {
   lockAndGet: string;
   lockAndGetScoped: string;
   getCheckpoint: string;
+  /** {@link LucidStateStore.beginTurn} on Postgres (see {@link beginTurnPgSql}). */
+  beginTurn: string;
+  beginTurnScoped: string;
+  /** The runs column list (quoted, comma-joined) these reads name. */
+  runCols: string;
 }
 
 /**
@@ -2648,7 +2918,7 @@ interface HotStatements {
   /**
    * {@link updateRun} of a suspend (conditional) that also lets go of the lease unless a wake was
    * requested, returning whether the lease is no longer the owner's and which of the wait seqs are
-   * settled (see `LucidStateStore.suspendRunReleasingLease`). Bindings: the `keys` values, the owner
+   * settled (see `LucidStateStore.suspendTurnReleasing`). Bindings: the `keys` values, the owner
    * twice, the run id, the statuses, the owner, the run id, the wait seqs.
    */
   suspendReleasing(keys: string[]): string;
@@ -2657,6 +2927,64 @@ interface HotStatements {
    * carry no singleton marker (see `LucidStateStore.settleTerminallyHot`).
    */
   settleRun(keys: string[], conditional: boolean, unmarked: boolean, releasing?: boolean): string;
+}
+
+/** A completed-or-not checkpoint as a `json_build_object` of the replay columns (`input` only when
+ *  the step is not completed, as the replay read). */
+const HISTORY_OBJECT = CHECKPOINT_COLUMNS_BUT_INPUT.map((col) => `'${col}', c.${quote(col)}`)
+  .concat([`'input', case when c."status" = 'completed' then null else c."input" end`])
+  .join(', ');
+
+/**
+ * {@link LucidStateStore.beginTurn} on Postgres, one statement. `prev` reads the run's status under a
+ * row lock, so the `UPDATE` (the lease's compare-and-set, and `pending` → `running` when asked) knows
+ * whether it started the run; the history and frontier are subqueries of the `RETURNING`, only
+ * evaluated when asked for. Placeholders: run id, owner, lease until, start keys, start keys, now
+ * (updated_at), now (lease check), skipped statuses, [scope namespaces], history?, history?.
+ */
+function beginTurnPgSql(
+  runs: string,
+  checkpoints: string,
+  waiters: string,
+  runCols: string,
+  scoped: boolean,
+): string {
+  const cols = runCols
+    .split(', ')
+    .map((c) => `r.${c}`)
+    .join(', ');
+  const starts = `r."status" = 'pending' and (r."workflow" || chr(31) || r."workflow_version") = any(?::text[])`;
+  return `with prev as (select "id", "status" from ${runs} where "id" = ? for update)
+update ${runs} as r set "locked_by" = ?, "locked_until" = ?,
+  "status" = case when ${starts} then 'running' else r."status" end,
+  "updated_at" = case when ${starts} then ?::bigint else r."updated_at" end
+from prev
+where r."id" = prev."id" and (r."locked_until" is null or r."locked_until" <= ?)
+  and not (r."status" = any(?::text[]))${scoped ? ` and r."namespace" = any(?::text[])` : ''}
+returning ${cols}, prev."status" as "prev_status",
+  case when ?::boolean then (select coalesce(json_agg(json_build_object(${HISTORY_OBJECT}) order by c."seq"), '[]'::json) from ${checkpoints} as c where c."run_id" = r."id") end as "history",
+  case when ?::boolean then greatest(
+    (select max(c."seq") from ${checkpoints} as c where c."run_id" = r."id"),
+    (select max(w."seq") from ${waiters} as w where w."run_id" = r."id")) end as "frontier"`;
+}
+
+/** {@link TurnStart} of a leased run row, its previous status and (maybe) history and frontier. */
+function turnStartOf(
+  row: Record<string, unknown>,
+  prevStatus: unknown,
+  history: StepCheckpoint[] | undefined,
+  frontier: number | undefined,
+): TurnStart {
+  const run = rowToRun(row as unknown as RunRow);
+  const started = prevStatus === 'pending' && run.status === 'running';
+  return history === undefined ? { run, started } : { run, started, history, frontier };
+}
+
+/** The frontier of `history`: its highest seq, or the highest waiter seq when higher (`-1` none). */
+function frontierOf(history: StepCheckpoint[], waiterSeq: unknown): number {
+  let max = waiterSeq == null ? -1 : Number(waiterSeq);
+  for (const cp of history) if (cp.seq > max) max = cp.seq;
+  return max;
 }
 
 /** A quoted, schema-qualified table name for raw SQL: `"schema"."table"`, or `"table"`. */
@@ -2676,6 +3004,7 @@ function hotStatements(schema: string | undefined): HotStatements {
   const ATTRIBUTES_T = quotedTable(schema, DURABLE_TABLES.attributes);
   const SIGNALS_T = quotedTable(schema, DURABLE_TABLES.bufferedSignals);
   const EVENTS_T = quotedTable(schema, DURABLE_TABLES.bufferedEvents);
+  const WAITERS_T = quotedTable(schema, DURABLE_TABLES.signalWaiters);
   /** Statements whose column list is the row's own keys, built once per key set. */
   const shaped = new Map<string, string>();
   const shapedSql = (key: string, build: () => string): string => {
@@ -2691,6 +3020,13 @@ function hotStatements(schema: string | undefined): HotStatements {
     `insert into ${table} (${keys.map(quote).join(', ')}) values (${keys.map(() => '?').join(', ')})`;
   const statements: HotStatements = {
     reads: (cols, checkpointCols) => ({
+      runCols: cols,
+      beginTurn: shapedSql(`begin-turn:${cols}`, () =>
+        beginTurnPgSql(RUNS_T, CHECKPOINTS_T, WAITERS_T, cols, false),
+      ),
+      beginTurnScoped: shapedSql(`begin-turn-scoped:${cols}`, () =>
+        beginTurnPgSql(RUNS_T, CHECKPOINTS_T, WAITERS_T, cols, true),
+      ),
       getCheckpoint: shapedSql(
         `checkpoint-get:${checkpointCols}`,
         () =>
@@ -3043,6 +3379,17 @@ async function updateReturning(
 ): Promise<Array<Record<string, unknown>>> {
   const { sql, bindings } = query.toSQL().toNative();
   return rawRows(await client.rawQuery(`${sql} returning *`, bindings as never[]));
+}
+
+/** What a one-statement terminal settle read back besides applying (see `settleTerminallyHot`). */
+interface TerminalWrite {
+  woken?: boolean;
+  waiters?: { token: boolean; prefix: boolean };
+}
+
+/** A boolean column as any driver returns it. */
+function truthy(value: unknown): boolean {
+  return value === true || value === 1 || value === '1' || value === 't';
 }
 
 /** The rows of a raw query's result, whatever the driver's shape (`pg`, `mysql2`, SQLite). */
