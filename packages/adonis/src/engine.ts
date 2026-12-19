@@ -25,6 +25,7 @@ import {
   countRuns,
   resolveConcurrency,
 } from './concurrency.js';
+import type { DurableConfig } from './define_config.js';
 import { DISPATCH_KEY, dispatchKey, type KeyedTask } from './dispatch-key.js';
 import {
   type BlockedDispatch,
@@ -1171,13 +1172,13 @@ interface RunGate {
  * same way local steps do.
  */
 export class WorkflowEngine {
-  private readonly store: StateStore;
+  private store: StateStore;
   /** Ordered transport pool (dispatch + failover). Empty = no remote steps. */
-  private readonly pool: TransportPool;
+  private pool: TransportPool;
   /** The primary task transport (first of the pool), used to build an on-the-fly remote-workflow
    *  executor for convention dispatch. Undefined when no transport is wired. */
-  private readonly primaryTransport?: Transport | undefined;
-  private readonly controlPlane?: ControlPlane | undefined;
+  private primaryTransport?: Transport | undefined;
+  private controlPlane?: ControlPlane | undefined;
   private readonly clock: () => number;
   private readonly instanceId: string;
   /** Worker-pool partition stamped on created runs and used to scope the poll/resume paths.
@@ -1190,8 +1191,8 @@ export class WorkflowEngine {
    */
   readonly schedules: ScheduleClient;
   /** Whether the worker tick fires {@link schedules} (the `persistedSchedules` option). */
-  readonly persistedSchedulesEnabled: boolean;
-  private readonly leaseMs: number;
+  persistedSchedulesEnabled: boolean;
+  private leaseMs: number;
   /**
    * The engine clock when this instance was constructed. Every lease THIS incarnation writes ends at
    * or after `bootedAt + leaseMs`; a lease held under {@link instanceId} that ends before that was
@@ -1199,11 +1200,11 @@ export class WorkflowEngine {
    * {@link selfReclaimable}.
    */
   private readonly bootedAt: number;
-  private readonly maxRecoveryAttempts?: number | undefined;
-  private readonly unregisteredWorkflowGraceMs: number;
-  private readonly reconcileMs: number | undefined;
+  private maxRecoveryAttempts?: number | undefined;
+  private unregisteredWorkflowGraceMs: number;
+  private reconcileMs: number | undefined;
   /** Parked workflow bodies kept between turns (see {@link WorkflowEngineDeps.stickyRuns}). */
-  private readonly sticky: StickyCache;
+  private sticky: StickyCache;
   /** Pending runs claimed by {@link runPending} for the turn about to run them, as read by the claim. */
   private readonly claimedRuns = new Map<string, WorkflowRun>();
   /** The continuation each turn executing here runs in, by run id, while the turn runs. */
@@ -1212,46 +1213,46 @@ export class WorkflowEngine {
   private repliesRouted = false;
   /** The run row stamp (`updatedAt`, epoch ms) a turn here wrote when it settled `suspended`. */
   private readonly suspendStamps = new Map<string, number>();
-  private readonly heartbeatPersistThrottleMs: number;
-  private readonly timerBatchSize: number;
-  private readonly eventBufferTtlMs: number | undefined;
-  private readonly remoteRedispatchMs: number | undefined;
-  private readonly remoteResultPollMs: number;
-  private readonly remoteRedispatchMax: number;
+  private heartbeatPersistThrottleMs: number;
+  private timerBatchSize: number;
+  private eventBufferTtlMs: number | undefined;
+  private remoteRedispatchMs: number | undefined;
+  private remoteResultPollMs: number;
+  private remoteRedispatchMax: number;
   /** The lost-step recovery window (see {@link WorkflowEngineDeps.lostStepRecoveryMs}); `undefined` = off. */
-  private readonly lostStepRecoveryMs: number | undefined;
+  private lostStepRecoveryMs: number | undefined;
   /** `stepId|attempts` of the silent steps the recovery already logged it would not re-dispatch. */
   private readonly lostStepSkipsLogged = new Map<string, true>();
-  private readonly remoteAdvanceSilenceMs: number | undefined;
-  private readonly waitForRunPollMs: number;
-  private readonly webhookUrl?: ((token: string) => string) | undefined;
-  private readonly traceparent?: (() => string | undefined) | undefined;
-  private readonly context?: (() => Record<string, unknown> | undefined) | undefined;
+  private remoteAdvanceSilenceMs: number | undefined;
+  private waitForRunPollMs: number;
+  private webhookUrl?: ((token: string) => string) | undefined;
+  private traceparent?: (() => string | undefined) | undefined;
+  private context?: (() => Record<string, unknown> | undefined) | undefined;
   /** Establish the originating context ambiently around a local step body (see {@link WorkflowEngineDeps.rehydrate}). Default passthrough. */
-  private readonly rehydrate: <T>(carrier: Record<string, unknown> | undefined, fn: () => T) => T;
-  private readonly tenancy: EngineTenancy | undefined;
-  private readonly compensationRetries: number;
-  private readonly compensationTimeoutMs: number;
-  private readonly retention:
+  private rehydrate: <T>(carrier: Record<string, unknown> | undefined, fn: () => T) => T;
+  private tenancy: EngineTenancy | undefined;
+  private compensationRetries: number;
+  private compensationTimeoutMs: number;
+  private retention:
     | Partial<Record<'completed' | 'failed' | 'cancelled' | 'dead', number>>
     | undefined;
-  private readonly retentionPolicies: ScopedRetentionPolicy[];
+  private retentionPolicies: ScopedRetentionPolicy[];
   // -Infinity so the FIRST sweep always runs (a fake/test clock may start near 0).
   #lastRetentionSweepAt = Number.NEGATIVE_INFINITY;
   /** Archival hooks run (awaited, in order) before a retention eviction deletes a run. */
   private readonly evictListeners = new Set<
     (run: WorkflowRun, checkpoints: StepCheckpoint[]) => void | Promise<void>
   >();
-  private readonly stalledAfterMs: number;
+  private stalledAfterMs: number;
   /** Pager hooks for the stranded-run signature (see {@link onStalled}). */
   private readonly stalledListeners = new Set<(info: StalledRunInfo) => void>();
   /** `runId → run.updatedAt ms` at last stalled notification, so one episode pages once. */
   readonly #notifiedStalled = new Map<string, number>();
   #lastStalledSweepAt = Number.NEGATIVE_INFINITY;
   /** Persist a `running` checkpoint at the start of a local step body (see {@link WorkflowEngineDeps.trackStepStart}). */
-  private readonly trackStepStart: boolean;
+  private trackStepStart: boolean;
   /** Where a freshly-started run executes — in-process by default (see {@link RunDispatcher}). */
-  private readonly runDispatcher: RunDispatcher;
+  private runDispatcher: RunDispatcher;
   /**
    * True when NO custom `runDispatcher` was supplied — i.e. runs execute in-process via the default
    * fire-and-forget dispatcher. Only then does an internal handoff (continue-as-new, a deferred child)
@@ -1259,12 +1260,12 @@ export class WorkflowEngine {
    * custom (no-op / broker) dispatcher the run executes off this instance, so the handoff guarantees
    * only the durable persist (the in-process rolled-back-transaction hazard doesn't apply there).
    */
-  private readonly usesInProcessDispatch: boolean;
+  private usesInProcessDispatch: boolean;
   /** The control-plane's OWN handshake descriptor — negotiated against each worker's descriptor to
    *  detect protocol incompatibility before dispatch (design §7.3/§7.4). Built once at construction. */
   private readonly cpDescriptor: WorkerDescriptor;
   /** How long a `blocked` run waits before the recovery poll re-checks the live fleet (design §7.5). */
-  private readonly blockedPollMs: number;
+  private blockedPollMs: number;
 
   /** Per-key serialization for singleton workflows (admission, back-pressure, notify-on-release). */
   private readonly singletons: SingletonGate;
@@ -1304,7 +1305,7 @@ export class WorkflowEngine {
   /** Notified when a run is dead-lettered (moved to `dead`) — a hook for a DLQ handler. */
   private readonly deadListeners = new Set<(run: WorkflowRun) => void>();
   /** The fleet-default dead-letter workflow's name — see {@link WorkflowEngineDeps.deadLetterWorkflow}. */
-  private readonly deadLetterWorkflow: string | undefined;
+  private deadLetterWorkflow: string | undefined;
   /** Validators gating `engine.update`, keyed by `<workflow>:<updateName>`. */
   private readonly updateValidators = new Map<string, UpdateValidator>();
   /** Runs being cancelled WITH saga compensation — see `cancel({ compensate: true })`. */
@@ -1318,7 +1319,7 @@ export class WorkflowEngine {
   /** Schedule-pause broadcasts still being handed to the control plane (see {@link flushControl}). */
   readonly #controlInFlight = new Set<Promise<unknown>>();
   /** Flow-control admission backend for remote steps (see {@link registerQueue}). */
-  private readonly admission: AdmissionBackend;
+  private admission: AdmissionBackend;
   /** Runs on THIS instance blocked on admission, by queue — woken early on a freed-slot signal. */
   private readonly queueWaiters = new Map<string, Set<string>>();
   /** Which queue a dispatched step took a slot from, by stepId — so the result can release it.
@@ -1394,7 +1395,7 @@ export class WorkflowEngine {
    * {@link Transport.dispatchRuns}), when the primary transport has one and no custom
    * `runDispatcher` was supplied. Unset: runs execute on the instance that dispatches them.
    */
-  private readonly runQueue: Transport | undefined;
+  private runQueue: Transport | undefined;
   /** Stops this instance's run-queue consumer (see {@link Transport.onRun}); unset once stopped. */
   private stopRunConsumer: (() => Promise<void>) | undefined;
   /** Runs waiting to go out in the next {@link Transport.dispatchRuns} batch, by run id. */
@@ -1436,6 +1437,119 @@ export class WorkflowEngine {
   private drainSpentMs = 0;
   /** Re-arms the deadline of every {@link drain} currently waiting, when more wait is reported. */
   private readonly drainRearms = new Set<() => void>();
+
+  /** Attach the engine's step result, heartbeat and step-event handlers to a transport pool. */
+  private bindPool(pool: TransportPool): void {
+    pool.bind(
+      async (result) => {
+        this.heartbeatWrites.delete(result.stepId);
+        // In-memory path (a `timeoutMs` step awaiting on THIS instance): resolve its pending promise.
+        const waiter = this.pending.get(result.stepId);
+        if (waiter) {
+          this.pending.delete(result.stepId);
+          if (result.status === 'completed') {
+            waiter.resolve({
+              output: result.output,
+              startedAt: result.startedAt,
+              events: result.events,
+            });
+          } else {
+            waiter.reject(new RemoteStepError(result.error));
+          }
+          return;
+        }
+        // Durable path: no in-memory waiter (the step suspended the run, possibly on another
+        // instance) → settle the checkpoint and resume the run here. The settle is awaited so the
+        // result isn't acked before it's durable, but the resume is fire-and-forget (see
+        // completeRemoteResult) so a resumed turn awaiting its NEXT step can't wedge this serial loop.
+        await this.completeRemoteResult(result);
+      },
+      // A heartbeat for an in-flight long step resets its liveness window (see callRemote) and is
+      // persisted (throttled) on the step's checkpoint so liveness is visible cross-process. With no
+      // in-memory waiter (the step suspended DURABLY, possibly on another instance) the beat rearms
+      // the step's durable LEASE instead, so a worker still holding a long step is never presumed
+      // lost and double-dispatched (see rearmStepLease).
+      //
+      // A RUN-scoped beat (no `stepId`: a worker replaying a long workflow TURN) keeps that turn alive
+      // instead: an inline advance awaiting on THIS instance rearms its in-memory deadline, otherwise
+      // the awaited turn's durable re-drive deadline moves forward (see rearmDecisionDeadline).
+      async (beat) => {
+        if (!beat.stepId) {
+          const resetTurn = this.heartbeatResets.get(turnBeatKey(beat.runId));
+          if (resetTurn) resetTurn(beat.at);
+          else await this.rearmDecisionDeadline(beat.runId);
+          return;
+        }
+        const reset = this.heartbeatResets.get(beat.stepId);
+        // An automatic liveness beat never rearms a `timeoutMs` window, which measures the handler's
+        // own beats (the engine does not ask such a step for them; this guards a worker that sends
+        // them anyway).
+        if (reset) {
+          // …nor is it persisted where that window could read it back (its cross-instance salvage).
+          if (beat.liveness) return;
+          reset(beat.at);
+        } else await this.rearmStepLease(beat.runId, beat.seq);
+        this.persistHeartbeat(beat);
+      },
+      // A remote workflow worker streams each local step's lifecycle (running → completed/failed) so
+      // it's checkpointed live, not all-at-once when the long turn ends.
+      async (event) => {
+        await this.persistStepEvent(event);
+      },
+    );
+  }
+
+  /** Subscribe the engine's control-message handler to a control plane. */
+  private bindControlPlane(plane?: ControlPlane): void {
+    plane?.onControl((msg) => {
+      if (msg.from === this.instanceId) return;
+      if (msg.kind === 'event') {
+        // `at` may be a string after JSON transit (Redis) — normalize back to a Date.
+        this.deliver(markRemoteEvent({ ...msg.event, at: new Date(msg.event.at) }));
+        this.settleAwaitedElsewhere(msg.event);
+      } else if (msg.kind === 'events') {
+        for (const event of msg.events) {
+          this.deliver(markRemoteEvent({ ...event, at: new Date(event.at) }));
+          this.settleAwaitedElsewhere(event);
+        }
+      } else if (msg.kind === 'cancel') {
+        this.notifyCancelled(msg.runId);
+      } else if (msg.kind === 'schedulePause') {
+        // A console on another instance paused/resumed a schedule — apply it here so THIS ticker
+        // honors it too (runtime-only; a deploy resets to the config).
+        this.#schedulePauseOverrides.set(msg.key, msg.paused);
+      } else if (msg.kind === 'enqueued') {
+        // A run was enqueued on another instance — let worker subscribers pick it up immediately
+        // instead of waiting for the next poll. (Self-broadcasts are already filtered above.)
+        this.wakeIdle('work');
+        for (const fn of this.enqueuedListeners) {
+          try {
+            fn(msg.runId);
+          } catch {
+            /* an enqueue listener must not break the engine */
+          }
+        }
+      }
+    });
+  }
+
+  /** The default in-process run dispatcher (see {@link WorkflowEngineDeps.runDispatcher}). */
+  private createDefaultDispatcher(): RunDispatcher {
+    return {
+      dispatch: (runId) =>
+        this.trackEffect(
+          this.localRuns.submit(runId, () =>
+            this.runOne(runId).catch((err) => {
+              console.warn(
+                `[adonis-durable] in-process pickup of run ${runId} failed (a pending-run poll or recovery retries it): ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }),
+          ),
+        ),
+    };
+  }
 
   constructor(deps: WorkflowEngineDeps) {
     this.store = deps.store;
@@ -1571,20 +1685,7 @@ export class WorkflowEngine {
     // closed connection, or a dropped schema. The one-microtask defer is kept.
     //
     // Bounded: a wide fan's children wait here as run ids instead of all executing at once.
-    this.runDispatcher = deps.runDispatcher ?? {
-      dispatch: (runId) =>
-        this.trackEffect(
-          this.localRuns.submit(runId, () =>
-            this.runOne(runId).catch((err) => {
-              console.warn(
-                `[adonis-durable] in-process pickup of run ${runId} failed (a pending-run poll or recovery retries it): ${
-                  err instanceof Error ? err.message : String(err)
-                }`,
-              );
-            }),
-          ),
-        ),
-    };
+    this.runDispatcher = deps.runDispatcher ?? this.createDefaultDispatcher();
     // A primary transport with a run queue shared by every instance distributes the runs instead:
     // every run this engine would execute on itself goes through the queue, and every instance
     // consuming it (each driving instance) takes its share. A custom dispatcher owns execution
@@ -1596,8 +1697,11 @@ export class WorkflowEngine {
       typeof runQueue.onDispatchedRun === 'function'
         ? runQueue
         : undefined;
+    const engineRef = this;
     this.singletons = new SingletonGate({
-      store: this.store,
+      get store() {
+        return engineRef.store;
+      },
       clock: this.clock,
       dispatch: (runId) => {
         void this.dispatchRun(runId, 'wake', { lookup: true });
@@ -1617,63 +1721,7 @@ export class WorkflowEngine {
           queueMs: waitedMs,
         }),
     });
-    this.pool.bind(
-      async (result) => {
-        this.heartbeatWrites.delete(result.stepId);
-        // In-memory path (a `timeoutMs` step awaiting on THIS instance): resolve its pending promise.
-        const waiter = this.pending.get(result.stepId);
-        if (waiter) {
-          this.pending.delete(result.stepId);
-          if (result.status === 'completed') {
-            waiter.resolve({
-              output: result.output,
-              startedAt: result.startedAt,
-              events: result.events,
-            });
-          } else {
-            waiter.reject(new RemoteStepError(result.error));
-          }
-          return;
-        }
-        // Durable path: no in-memory waiter (the step suspended the run, possibly on another
-        // instance) → settle the checkpoint and resume the run here. The settle is awaited so the
-        // result isn't acked before it's durable, but the resume is fire-and-forget (see
-        // completeRemoteResult) so a resumed turn awaiting its NEXT step can't wedge this serial loop.
-        await this.completeRemoteResult(result);
-      },
-      // A heartbeat for an in-flight long step resets its liveness window (see callRemote) and is
-      // persisted (throttled) on the step's checkpoint so liveness is visible cross-process. With no
-      // in-memory waiter (the step suspended DURABLY, possibly on another instance) the beat rearms
-      // the step's durable LEASE instead, so a worker still holding a long step is never presumed
-      // lost and double-dispatched (see rearmStepLease).
-      //
-      // A RUN-scoped beat (no `stepId`: a worker replaying a long workflow TURN) keeps that turn alive
-      // instead: an inline advance awaiting on THIS instance rearms its in-memory deadline, otherwise
-      // the awaited turn's durable re-drive deadline moves forward (see rearmDecisionDeadline).
-      async (beat) => {
-        if (!beat.stepId) {
-          const resetTurn = this.heartbeatResets.get(turnBeatKey(beat.runId));
-          if (resetTurn) resetTurn(beat.at);
-          else await this.rearmDecisionDeadline(beat.runId);
-          return;
-        }
-        const reset = this.heartbeatResets.get(beat.stepId);
-        // An automatic liveness beat never rearms a `timeoutMs` window, which measures the handler's
-        // own beats (the engine does not ask such a step for them; this guards a worker that sends
-        // them anyway).
-        if (reset) {
-          // …nor is it persisted where that window could read it back (its cross-instance salvage).
-          if (beat.liveness) return;
-          reset(beat.at);
-        } else await this.rearmStepLease(beat.runId, beat.seq);
-        this.persistHeartbeat(beat);
-      },
-      // A remote workflow worker streams each local step's lifecycle (running → completed/failed) so
-      // it's checkpointed live, not all-at-once when the long turn ends.
-      async (event) => {
-        await this.persistStepEvent(event);
-      },
-    );
+    this.bindPool(this.pool);
     // Step results come back to the instance holding the body parked on the step, where a transport
     // can route them (see WorkflowEngineDeps.routeReplies).
     if ((deps.routeReplies ?? true) && this.sticky.enabled) {
@@ -1682,36 +1730,7 @@ export class WorkflowEngine {
     // Control plane: re-broadcast lifecycle events from OTHER instances to this instance's
     // subscribers (cross-pod live-tail), and act on cancellations issued elsewhere. A broker may
     // echo our own publish back — ignore those (we already handled them locally) to avoid duplicates.
-    this.controlPlane?.onControl((msg) => {
-      if (msg.from === this.instanceId) return;
-      if (msg.kind === 'event') {
-        // `at` may be a string after JSON transit (Redis) — normalize back to a Date.
-        this.deliver(markRemoteEvent({ ...msg.event, at: new Date(msg.event.at) }));
-        this.settleAwaitedElsewhere(msg.event);
-      } else if (msg.kind === 'events') {
-        for (const event of msg.events) {
-          this.deliver(markRemoteEvent({ ...event, at: new Date(event.at) }));
-          this.settleAwaitedElsewhere(event);
-        }
-      } else if (msg.kind === 'cancel') {
-        this.notifyCancelled(msg.runId);
-      } else if (msg.kind === 'schedulePause') {
-        // A console on another instance paused/resumed a schedule — apply it here so THIS ticker
-        // honors it too (runtime-only; a deploy resets to the config).
-        this.#schedulePauseOverrides.set(msg.key, msg.paused);
-      } else if (msg.kind === 'enqueued') {
-        // A run was enqueued on another instance — let worker subscribers pick it up immediately
-        // instead of waiting for the next poll. (Self-broadcasts are already filtered above.)
-        this.wakeIdle('work');
-        for (const fn of this.enqueuedListeners) {
-          try {
-            fn(msg.runId);
-          } catch {
-            /* an enqueue listener must not break the engine */
-          }
-        }
-      }
-    });
+    this.bindControlPlane(this.controlPlane);
     this.accumulators = new EventAccumulators(this);
     this.entities = new Entities(this, {
       bufferSignal: (token, payload) => this.store.bufferSignal(token, payload),
@@ -1721,6 +1740,169 @@ export class WorkflowEngine {
     // Consume the run queue last, once the transport has this engine's namespace. A process whose
     // transport defers its consumers (an ace command) still dispatches through the queue and leaves
     // the runs to the instances that consume it.
+    this.consumeRuns();
+  }
+
+  /** @internal Provider callback used by {@link reload}. */
+  #reloadHandler?: (nextConfig?: DurableConfig) => Promise<DurableConfig>;
+
+  /** @internal Bind the provider-owned live reload entry point. */
+  bindReload(handler: (nextConfig?: DurableConfig) => Promise<DurableConfig>): void {
+    this.#reloadHandler = handler;
+  }
+
+  /**
+   * Reload `config/durable.ts` in place without a redeploy. Without an argument the provider's
+   * stored config source (a plain object or `configProvider.create(...)`) is resolved again; pass a
+   * config to apply one directly. The provider validates it with `defineConfig` and rebuilds the
+   * config-dependent store, transports, control plane, admission/queues, timeouts and worker before
+   * swapping atomically. This engine singleton stays the same, so app code holding it sees the
+   * update; an invalid config or failing driver factory rejects and the previous config keeps
+   * working. Topology, namespace, instanceId, discovery paths and consoleCommands are boot-only and
+   * refused with the previous config kept.
+   */
+  async reload(nextConfig?: DurableConfig): Promise<DurableConfig> {
+    if (!this.#reloadHandler) {
+      throw new Error(
+        '[@adonis-agora/durable] reload() is only available on the WorkflowEngine built by DurableProvider',
+      );
+    }
+    return this.#reloadHandler(nextConfig);
+  }
+
+  /**
+   * @internal Apply a fully prepared config generation in place. Every fallible step (building the
+   * next pool, registering queues, subscribing to a new control plane) runs before any field is
+   * swapped, so a throw leaves the previous generation untouched.
+   */
+  applyReloadConfig(deps: WorkflowEngineDeps, queues: readonly QueueConfig[] = []): void {
+    const nextStore = deps.store;
+    const nextAdmission: AdmissionBackend =
+      deps.admission ?? new InMemoryAdmissionBackend(this.clock);
+    if (nextAdmission !== this.admission) {
+      nextAdmission.onFreed?.((queue) => this.wakeQueueWaiters(queue));
+    }
+    for (const queue of queues) nextAdmission.register(queue);
+
+    const stickyRuns = deps.stickyRuns ?? DEFAULT_STICKY_RUNS;
+    const stickyIdle = deps.stickyIdleMs ?? DEFAULT_STICKY_IDLE_MS;
+    const nextStickyMaxEntries = Number.isFinite(stickyRuns)
+      ? Math.max(0, Math.floor(stickyRuns))
+      : DEFAULT_STICKY_RUNS;
+    const nextStickyIdleMs =
+      Number.isFinite(stickyIdle) && stickyIdle >= 0 ? stickyIdle : DEFAULT_STICKY_IDLE_MS;
+    const nextSticky =
+      this.sticky.maxEntries === nextStickyMaxEntries && this.sticky.maxIdleMs === nextStickyIdleMs
+        ? this.sticky
+        : new StickyCache(nextStickyMaxEntries, nextStickyIdleMs);
+
+    const nextPool = new TransportPool(
+      deps.transports ?? (deps.transport ? [{ id: 'default', transport: deps.transport }] : []),
+      deps.onDemandTransports,
+    );
+    this.bindPool(nextPool);
+    if (this.namespace !== undefined) nextPool.useNamespace(this.namespace);
+    const repliesRouted =
+      (deps.routeReplies ?? true) && nextSticky.enabled
+        ? nextPool.routeReplies(this.instanceId)
+        : false;
+
+    const nextControlPlane = deps.controlPlane;
+    if (nextControlPlane !== this.controlPlane) {
+      if (this.namespace !== undefined) nextControlPlane?.useNamespace?.(this.namespace);
+      this.bindControlPlane(nextControlPlane);
+    }
+
+    const blockedPoll = deps.blockedPollMs;
+    const nextBlockedPollMs =
+      blockedPoll !== undefined && Number.isFinite(blockedPoll) && blockedPoll >= 1
+        ? blockedPoll
+        : 5000;
+    const grace = deps.unregisteredWorkflowGraceMs;
+    const nextGrace =
+      grace !== undefined && Number.isFinite(grace) && grace >= 0 ? grace : 24 * 60 * 60 * 1000;
+    const reconcile = deps.reconcileMs;
+    const nextReconcile =
+      reconcile === undefined || !Number.isFinite(reconcile) || reconcile < 0
+        ? 300_000
+        : reconcile || undefined;
+    const throttle = deps.heartbeatPersistThrottleMs;
+    const nextThrottle =
+      throttle !== undefined && Number.isFinite(throttle) && throttle >= 0 ? throttle : 10_000;
+    const batch = deps.timerBatchSize;
+    const nextTimerBatch =
+      batch !== undefined && Number.isFinite(batch) && batch >= 1
+        ? Math.floor(batch)
+        : DEFAULT_TIMER_BATCH;
+    const ttl = deps.eventBufferTtlMs;
+    const nextEventBufferTtl =
+      ttl !== undefined && Number.isFinite(ttl) && ttl > 0 ? ttl : undefined;
+    const recovery = deps.lostStepRecoveryMs;
+    const nextLostStepRecovery =
+      recovery === undefined || !Number.isFinite(recovery) || recovery < 0
+        ? DEFAULT_LOST_STEP_RECOVERY_MS
+        : recovery || undefined;
+    const resultPoll = deps.remoteResultPollMs;
+    const nextResultPoll =
+      resultPoll !== undefined && Number.isFinite(resultPoll) && resultPoll >= 0
+        ? resultPoll
+        : DEFAULT_REMOTE_RESULT_POLL_MS;
+    const nextWaitPoll = validPollMs(deps.waitForRunPollMs) ?? DEFAULT_WAIT_FOR_RUN_POLL_MS;
+
+    const nextUsesInProcessDispatch = deps.runDispatcher === undefined;
+    const nextDispatcher = deps.runDispatcher ?? this.createDefaultDispatcher();
+    const nextPrimaryTransport = deps.transports?.[0]?.transport ?? deps.transport;
+    const nextRunQueue =
+      nextUsesInProcessDispatch &&
+      typeof nextPrimaryTransport?.dispatchRuns === 'function' &&
+      typeof nextPrimaryTransport.onDispatchedRun === 'function'
+        ? nextPrimaryTransport
+        : undefined;
+
+    // Everything fallible is done. Swap the generation in place.
+    this.store = nextStore;
+    this.schedules.rebindStore(nextStore);
+    this.pool = nextPool;
+    this.primaryTransport = nextPrimaryTransport;
+    this.controlPlane = nextControlPlane;
+    this.admission = nextAdmission;
+    this.sticky = nextSticky;
+    this.repliesRouted = repliesRouted;
+    this.leaseMs = deps.leaseMs ?? 30_000;
+    this.maxRecoveryAttempts = deps.maxRecoveryAttempts;
+    this.unregisteredWorkflowGraceMs = nextGrace;
+    this.reconcileMs = nextReconcile;
+    this.heartbeatPersistThrottleMs = nextThrottle;
+    this.timerBatchSize = nextTimerBatch;
+    this.eventBufferTtlMs = nextEventBufferTtl;
+    this.remoteRedispatchMs = deps.remoteRedispatchMs || undefined;
+    this.remoteRedispatchMax = Math.max(1, deps.remoteRedispatchMax ?? 10);
+    this.lostStepRecoveryMs = nextLostStepRecovery;
+    this.remoteResultPollMs = nextResultPoll;
+    this.remoteAdvanceSilenceMs = deps.remoteAdvanceSilenceMs || undefined;
+    this.waitForRunPollMs = nextWaitPoll;
+    this.webhookUrl = deps.webhookUrl;
+    this.traceparent = deps.traceparent;
+    this.context = deps.context;
+    this.rehydrate = deps.rehydrate ?? ((_carrier, fn) => fn());
+    this.tenancy = deps.tenancy;
+    this.compensationRetries = Math.max(1, deps.compensationRetries ?? 1);
+    this.compensationTimeoutMs = Math.max(1_000, deps.compensationTimeoutMs ?? 300_000);
+    this.retention = deps.retention;
+    this.retentionPolicies = deps.retentionPolicies ?? [];
+    this.deadLetterWorkflow =
+      deps.deadLetterWorkflow !== undefined ? workflowName(deps.deadLetterWorkflow) : undefined;
+    this.persistedSchedulesEnabled = deps.persistedSchedules ?? false;
+    this.stalledAfterMs = Math.max(60_000, deps.stalledAfterMs ?? 900_000);
+    this.trackStepStart = deps.trackStepStart ?? true;
+    this.blockedPollMs = nextBlockedPollMs;
+    this.usesInProcessDispatch = nextUsesInProcessDispatch;
+    this.runDispatcher = nextDispatcher;
+    this.runQueue = nextRunQueue;
+
+    const stopOld = this.stopRunConsumer;
+    this.stopRunConsumer = undefined;
+    if (stopOld) this.trackEffect(Promise.resolve(stopOld()).catch(() => undefined));
     this.consumeRuns();
   }
 
