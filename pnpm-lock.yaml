@@ -229,8 +229,8 @@ importers:
         version: 1.0.1(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.2(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2))
     devDependencies:
       '@adonis-agora/authkit-client':
-        specifier: 1.1.1
-        version: 1.1.1(ebe98805a9c5a6bfa8b42ea76505bc9f)
+        specifier: 1.1.2
+        version: 1.1.2(ebe98805a9c5a6bfa8b42ea76505bc9f)
       '@adonis-agora/diagnostics':
         specifier: 1.0.1
         version: 1.0.1(b3bec34aebad3b0c0efb375bd694c9a3)
@@ -436,8 +436,8 @@ importers:
 
 packages:
 
-  '@adonis-agora/authkit-client@1.1.1':
-    resolution: {integrity: sha512-6D16DXWUvSM/u2g/z2na57JWFf/FfBTK0OMD7AgF/loCqS99Iw919guQpsv0/KrS7cGuT48GNRLSxsmxHUwTcA==}
+  '@adonis-agora/authkit-client@1.1.2':
+    resolution: {integrity: sha512-Tmb0bKps7gjx3KTUzXbvEgqTTwnvWbFGaYzzwqS6GNATJBQAfYBHtkHI7DEkzxzU5jHL8vkvw+TbWJ/ElJwrZQ==}
     engines: {node: '>=24'}
     peerDependencies:
       '@adonis-agora/resilience': '>=0.1.0 <2.0.0'
@@ -451,8 +451,8 @@ packages:
       '@adonisjs/lucid':
         optional: true
 
-  '@adonis-agora/authkit-core@1.0.1':
-    resolution: {integrity: sha512-nDWOMC6TGYr9oEwyvDAKhxEKuCBo87bQ5Ds1HezOOgN+LLxrT/EcRdDSXseAU8uhuTBvUunKlxhtzCaCaZjWmg==}
+  '@adonis-agora/authkit-core@1.0.2':
+    resolution: {integrity: sha512-A3GVgfduvAdsb0Hxe1pt92dSJ16aRd1wfmRRW/8mmX5WhAV83UPF+8MIpHs5YalARCsVMkpSTl/52/KUKoHL6Q==}
     engines: {node: '>=24'}
 
   '@adonis-agora/diagnostics@1.0.1':
@@ -3195,9 +3195,6 @@ packages:
   jju@1.4.0:
     resolution: {integrity: sha512-8wb9Yw966OSxApiCt0K3yNJL8pnNeIv+OEq2YMidz4FKP6nonSRoOXc80iXY4JaN2FC11B9qsNmDsm+ZOfMROA==}
 
-  jose@6.2.18:
-    resolution: {integrity: sha512-doV4thUwgkrycJH4yLeqwTGIIZphHl+pk7CPReuMIhYhncmgzdko85MaCG4YQFTxqMFr1/oEH32tZuKKovcDEg==}
-
   jose@6.3.1:
     resolution: {integrity: sha512-mk93iX+xGxYGLrE4ClUZQ7ejfBIr6BO8ZZJ0/sFHlMAA1lJJRkVTN1eOOf+OWHvX6d0yEAixxyPOE7P6oZhOEg==}
 
@@ -4426,17 +4423,17 @@ packages:
 
 snapshots:
 
-  '@adonis-agora/authkit-client@1.1.1(ebe98805a9c5a6bfa8b42ea76505bc9f)':
+  '@adonis-agora/authkit-client@1.1.2(ebe98805a9c5a6bfa8b42ea76505bc9f)':
     dependencies:
-      '@adonis-agora/authkit-core': 1.0.1
+      '@adonis-agora/authkit-core': 1.0.2
       '@adonisjs/auth': 10.1.1(979a3e87db17fbe330ae4e9dacbc3b84)
       '@adonisjs/core': 7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
       '@adonisjs/session': 8.4.0(@adonisjs/assembler@8.6.2(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.2(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))
-      jose: 6.2.18
+      jose: 6.3.1
     optionalDependencies:
       '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.2(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2)
 
-  '@adonis-agora/authkit-core@1.0.1': {}
+  '@adonis-agora/authkit-core@1.0.2': {}
 
   '@adonis-agora/diagnostics@1.0.1(b3bec34aebad3b0c0efb375bd694c9a3)':
     dependencies:
@@ -6899,8 +6896,6 @@ snapshots:
   jiti@2.7.0: {}
 
   jju@1.4.0: {}
-
-  jose@6.2.18: {}
 
   jose@6.3.1: {}
 
