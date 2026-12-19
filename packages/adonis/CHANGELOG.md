@@ -1,5 +1,11 @@
 # @adonis-agora/durable
 
+## 1.8.0
+
+### Minor Changes
+
+- [#727](https://github.com/DavideCarvalho/adonis-agora-durable/pull/727) [`1b62649`](https://github.com/DavideCarvalho/adonis-agora-durable/commit/1b62649ba0ecec552e195498218473149bfd43a5) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Support `configProvider` resolution and live config reload on the main singleton (`reload(nextConfig?)`), with validation, atomic swap, rollback to the previous config on failure, and boot-only field guards.
+
 ## 1.7.0
 
 ### Minor Changes
