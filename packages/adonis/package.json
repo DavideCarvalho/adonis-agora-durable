@@ -197,7 +197,7 @@
   },
   "devDependencies": {
     "@adonis-agora/authkit-client": "1.1.2",
-    "@adonis-agora/diagnostics": "1.0.1",
+    "@adonis-agora/diagnostics": "1.0.2",
     "@adonis-agora/durable-dashboard": "workspace:*",
     "@adonisjs/assembler": "8.6.2",
     "@adonisjs/auth": "10.1.1",
