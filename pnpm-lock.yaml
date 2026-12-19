@@ -316,8 +316,8 @@ importers:
   packages/dashboard:
     devDependencies:
       '@adonis-agora/filter-client':
-        specifier: 1.0.0
-        version: 1.0.0
+        specifier: 1.0.1
+        version: 1.0.1
       '@base-ui/react':
         specifier: 1.9.0
         version: 1.9.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -477,8 +477,8 @@ packages:
       ioredis:
         optional: true
 
-  '@adonis-agora/filter-client@1.0.0':
-    resolution: {integrity: sha512-2g0sgrDT1I0WK2pC71DIO7ZiV956KLpIUICwLgbRNHrzZW3dOZkTQyexbabof9OblPBUxjDcfCmr5adF2gOY3w==}
+  '@adonis-agora/filter-client@1.0.1':
+    resolution: {integrity: sha512-ODdiLVqJybFFwQuJnR1k2nvWwytoi+XS0F+L54HEap+c4TLF6tsuUNuU5PiJQxKuvouumJp5f+F8p4QC5VWUrw==}
     engines: {node: '>=24'}
     peerDependencies:
       '@tanstack/table-core': '>=8.0.0'
@@ -4444,7 +4444,7 @@ snapshots:
       '@opentelemetry/api': 1.10.0
       ioredis: 6.2.0(supports-color@10.2.2)
 
-  '@adonis-agora/filter-client@1.0.0': {}
+  '@adonis-agora/filter-client@1.0.1': {}
 
   '@adonis-agora/filter@1.0.1(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.2(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2))':
     dependencies:
