@@ -392,6 +392,9 @@ describe('lost-step recovery (evidence-gated, on by default)', () => {
           await waitFor(
             async () => broker.dispatched.length === 1 && (await parked(store, 'run1')),
           );
+          // Seconds after the send, in real time this clock skips: the send is known to have happened, so
+          // whichever replica looks first finds a lost step, not one that was never sent.
+          await (a as unknown as { confirmSends(ms: number): Promise<void> }).confirmSends(0);
           const first = broker.dispatched[0]!;
           broker.lose(first);
           const t0 = clock.now;
