@@ -186,7 +186,53 @@ present the idle worker loop's backoff ceiling defaults to 30 s (was 5 s; `node 
 `--max-idle-interval` is passed): polling stays as the backstop for crashed instances and
 lost hints, not as the wake path.
 
+### 9. Two commits per dispatched step
+
+A sequential `ctx.step` cost four commits: settle the result, take the lease, insert the next step's
+`pending` row, park the run. They are now two:
+
+- **Result + lease.** When this instance holds the run's parked body, `settleResultsIfPending` takes the
+  lease in the statement that settles the result.
+- **Next step + suspend.** The step's row is held until the turn suspends, and `settleTurn` inserts it.
+  The task is sent after that commit. A turn that is still running something else beside the step writes
+  it on its own, after a few rounds of the event loop.
+
+A process can die after that commit and before the send. In 1.x such a run still read `running`, and
+orphan recovery sent the step again one lease later. To keep that, the row is written with a deadline one
+lease away and the run wakes at it. The result clears it. A slow step's instance clears it after a third
+of the lease. A turn that finds it expired asks the broker, and sends the step again under the same key
+unless the broker still holds it.
+
+### 10. Group commit across runs
+
+These two writes are batched across runs (`stores/group-commit.ts`). The first leaves at once; the ones
+that arrive while two batches are in flight go out together. Postgres takes a batch as one statement,
+SQLite and MySQL as one transaction. A batch that fails is run again one write at a time.
+
+### 11. A native Redis transport
+
+`transports.redis()` replaces BullMQ's queues with one stream per queue and a consumer group
+(`transports/redis/broker.ts`). BullMQ moves each job between lists and hashes in Lua, about 30 commands
+per job and three jobs per step. Here a message is one entry, pushed to a blocked reader and deleted when
+acknowledged. The transport above the queues (routing, replies, heartbeats, sealing) is the same class for
+both.
+
 ## Measured outcome
+
+| Dispatched steps, 1.x → 2.0 | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| Workflows/s (5 steps each, 32 at once) | 57 → 191 | 32 → 49 | 102 → 224 |
+| Time per step, one at a time | 18.2 → 13.3 ms | 28.2 → 15.4 ms | 6.9 → 3.7 ms |
+| Engine CPU per workflow | 7.4 → 2.9 ms | 14.8 → 6.7 ms | 5.5 → 2.5 ms |
+| SQL statements per step, under load | 4.8 → 0.9 | 8.8 → 6.5 | 5.4 → 7.9 |
+| Redis commands per step, under load | 92 → 5.9 | 102 → 6.5 | 62 → 5.3 |
+
+1.x is the optimized 1.x branch (`perf/durable-1x-backport`) on `transports.bullmq()`; 2.0 is on
+`transports.redis()`. One engine, four workers, medians of 3 to 5 interleaved rounds. The machine was
+shared and busy, so read the times as ratios. SQLite's count goes up because it includes the
+`BEGIN`/`COMMIT` around each group; what it saves is commits.
+
+The table below predates sections 9 to 11, and compares 1.7 with 2.0 on `transports.bullmq()`.
 
 The full tables are in `packages/adonis/bench/results-2-0.md`. Each figure is the median of 5
 interleaved rounds per build, pinned to the same 4 CPUs as the database containers, 1.7 → 2.0:
@@ -206,9 +252,8 @@ interleaved rounds per build, pinned to the same 4 CPUs as the database containe
 | idle worker, SQL / min (steady state) | 316 → 29.5 | 436 → 436 (no push) | 316 → 316 (no push) |
 | dispatched `ctx.step`, step-to-step latency | 13.6 → 13.6 ms (broker-bound: ~120 Redis commands per step on both) | – | – |
 
-Dispatched steps gain in SQL and engine CPU, but not in latency. Their cost sits in the broker (see
-`results-2-0.md`), which this branch leaves unchanged on purpose, so the wire protocol stays
-compatible.
+On BullMQ, dispatched steps gain in SQL and engine CPU but not in latency: their cost sits in the
+broker. That is what section 11 removes.
 
 ### Folding in the 1.x optimization line
 
@@ -258,9 +303,6 @@ grouping its statements into one transaction is the win there.
 | Partitioned tables | Out of scope for per-step cost. They help retention (dropping a partition instead of `DELETE`) and could come later as an opt-in schema. |
 | `LISTEN/NOTIFY` for the db transport's own message tables | Not done. 2.0's wake bus covers engine-level wakes (timers, cross-process starts). The db transport still polls its message tables for step jobs and results; giving it `NOTIFY` is a transport-level change. |
 | MySQL: fold the terminal waiter probe into the `UPDATE` | Deferred. Saves the one `SELECT` after a terminal `UPDATE`, but needs a `multipleStatements` connection or a stored procedure (see the per-dialect plan). |
-| Insert a dispatched step's `pending` row in the suspend's write | Deferred. One statement fewer per dispatched step, but the dispatch has to be deferred until the turn is quiescent. |
-| Group commit across runs | Deferred. Batching checkpoint writes of concurrent runs into one statement would trade a tick of latency for throughput under load. It is a store-internal change that needs no major. |
-| Fewer Redis commands per dispatched step | Deferred. About 95 Redis commands per step, most of them inside BullMQ's Lua scripts. A leaner results path (a stream instead of a results queue) would break the wire protocol and the BullMQ integration, which is a separate project. |
 
 ## Compatibility summary
 
@@ -271,5 +313,5 @@ grouping its statements into one transaction is the win there.
   applies the additive repair, backfills `''`/`NULL` namespaces and removes orphaned attribute rows.
 * **Behaviour.** `trackStepStart` defaults to `{ afterMs: 1000 }`. A run's namespace is
   authoritative. The lease is released by the terminal write itself.
-* **Wire / Redis.** Unchanged. A rolling upgrade with 1.7 and 2.0 engines side by side is supported
+* **Wire / Redis.** Unchanged for the 1.x transports; `transports.redis()` has its own. A rolling upgrade with 1.7 and 2.0 engines side by side is supported
   (see [Rolling deploy](/docs/durable/migrating-to-2-0#rolling-deploy)).

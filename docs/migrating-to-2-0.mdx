@@ -7,7 +7,7 @@ icon: CircleArrowUp
 import { Callout } from 'fumadocs-ui/components/callout';
 
 2.0 makes every workflow turn cheaper and wakes runs at their due time instead of on the next poll.
-Your tables, your in-flight runs and the wire protocol stay as they are. Most apps upgrade by running
+Your tables, your in-flight runs and the transports you use today stay as they are. Most apps upgrade by running
 one migration and changing nothing else.
 
 What stays the same:
@@ -15,10 +15,15 @@ What stays the same:
 - **Tables, columns and indexes.** 2.0 adds, drops and retypes nothing (`DURABLE_SCHEMA_REVISION` is
   still 9).
 - **Persisted run history.** A 2.0 engine replays a run that 1.x suspended, and the other way round.
-- **The wire.** BullMQ, `queue` and `db` transport messages, the Redis key layout, the worker protocol
+- **The wire of the existing transports.** BullMQ, `queue` and `db` transport messages, the Redis key layout, the worker protocol
   and the handshake are what 1.7 sends.
 - **The authoring API.** `ctx.step`, `ctx.localStep`, `ctx.sleep`, signals, children and `ctx.patched`
   behave as before.
+
+What is new:
+
+- **`transports.redis()`**, a faster transport with its own wire format. Moving to it is optional and
+  separate from the upgrade: see [Moving from BullMQ](/docs/durable/transports/redis#moving-from-bullmq).
 
 What changes:
 
@@ -330,7 +335,7 @@ those runs replays, as on any 1.x restart.
 
 ## Rolling deploy
 
-Nothing persisted or on the wire changed, and both versions take the same run lease on the same
+Nothing persisted changed, nor the wire of the 1.x transports, and both versions take the same run lease on the same
 columns, so 1.x and 2.0 processes can serve one store at once. A run may be advanced by a 1.x engine
 and then by a 2.0 engine; the lease makes them take turns, never run it at the same time.
 
@@ -378,6 +383,11 @@ data migration's schema repair adds the ones an old install lacks. See also
 [Dialect requirements](/docs/durable/stores/lucid#dialect-requirements).
 
 ## Custom stores
+
+A store can also set `foldsTurnWrites` to write a dispatched step's two boundaries together:
+`settleTurn` then takes `insert`, `settleResultsIfPending` takes `lease`, and `renewCheckpointLease` must
+accept `undefined` as the new `wakeAt`. It is optional. Without it the engine writes them separately, as
+1.x did.
 
 A custom store must implement both new methods and pass the updated conformance kit,
 `runStateStoreContract` from `@adonis-agora/durable/testing/conformance`. It adds cases for
@@ -471,9 +481,21 @@ An idle Postgres worker with push wakeups and the 30 s idle ceiling dropped from
 statements per minute (steady state over 2 minutes). On MySQL and SQLite without Redis the idle cost
 is unchanged.
 
-Dispatched steps gain in SQL and engine CPU but not in step-to-step latency: their cost sits in the
-broker (about 95 Redis commands per step, mostly inside BullMQ's Lua scripts), which 2.0 leaves
-unchanged so the wire stays compatible.
+The dispatched-step row above keeps `transports.bullmq()` on both sides. Moving to
+[`transports.redis()`](/docs/durable/transports/redis) as well:
+
+| Dispatched steps, 1.x → 2.0 | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| Workflows/s (5 steps each, 32 at once) | 57 → 191 | 32 → 49 | 102 → 224 |
+| Time per step, one at a time | 18.2 → 13.3 ms | 28.2 → 15.4 ms | 6.9 → 3.7 ms |
+| Engine CPU per workflow | 7.4 → 2.9 ms | 14.8 → 6.7 ms | 5.5 → 2.5 ms |
+| SQL statements per step, under load | 4.8 → 0.9 | 8.8 → 6.5 | 5.4 → 7.9 |
+| Redis commands per step, under load | 92 → 5.9 | 102 → 6.5 | 62 → 5.3 |
+
+1.x is the optimized 1.x branch (`perf/durable-1x-backport`) on `transports.bullmq()`; 2.0 is on
+`transports.redis()`. One engine, four workers, medians of 3 to 5 interleaved rounds. The machine was
+shared and busy, so read the times as ratios. SQLite's count goes up because it includes the
+`BEGIN`/`COMMIT` around each group; what it saves is commits.
 
 The full tables, including p99s, memory and the methodology, are in the repository's
 `packages/adonis/bench/results-2-0.md`, and the design behind them in [Design: durable 2.0 performance](/docs/durable/design-2-0-performance).

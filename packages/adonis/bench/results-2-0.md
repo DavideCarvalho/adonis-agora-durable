@@ -381,3 +381,24 @@ Reading:
 - The ported one-statement run-queue pickup lost on Postgres dispatched step latency (324–350 →
   352–383 ms p50 in 5 alternating rounds against its parent, for −0.2 SQL/step), so it was dropped.
   The table above is after the drop: Postgres step p50 is 309 vs 303 ms before the merge.
+
+## Protocol, folded writes and group commit
+
+`bench/dispatched-steps.mjs`, `BENCH_TRANSPORT=redis` for 2.0, 1 engine, 4 workers, 300 workflows of 5 steps
+(150 on MySQL) or one run of 100 to 200 steps.
+
+| Dispatched steps, 1.x → 2.0 | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| Workflows/s (5 steps each, 32 at once) | 57 → 191 | 32 → 49 | 102 → 224 |
+| Time per step, one at a time | 18.2 → 13.3 ms | 28.2 → 15.4 ms | 6.9 → 3.7 ms |
+| Engine CPU per workflow | 7.4 → 2.9 ms | 14.8 → 6.7 ms | 5.5 → 2.5 ms |
+| SQL statements per step, under load | 4.8 → 0.9 | 8.8 → 6.5 | 5.4 → 7.9 |
+| Redis commands per step, under load | 92 → 5.9 | 102 → 6.5 | 62 → 5.3 |
+
+1.x is the optimized 1.x branch (`perf/durable-1x-backport`) on `transports.bullmq()`; 2.0 is on
+`transports.redis()`. One engine, four workers, medians of 3 to 5 interleaved rounds. The machine was
+shared and busy, so read the times as ratios. SQLite's count goes up because it includes the
+`BEGIN`/`COMMIT` around each group; what it saves is commits.
+
+The broker alone (`bench/broker-roundtrip.mjs`, no database): 117 → 9 Redis commands per step, p50
+1.71 → 0.84 ms, engine CPU 0.109 → 0.049 ms per step.
