@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CodecStateStore } from '../../../src/codec-state-store.js';
 import type { StepCheckpoint, WorkflowRun } from '../../../src/interfaces.js';
 import { GroupCommit } from '../../../src/stores/group-commit.js';
 import { LucidStateStore } from '../../../src/stores/lucid.js';
@@ -245,6 +246,66 @@ describe.each(dbBackends({ mysql: true }))(
         expect(settled?.checkpoint).toMatchObject({ status: 'completed', output: 7 });
         expect(settled?.leased).toBeUndefined();
         expect((await store.getRun('r1'))?.lockedBy).toBeUndefined();
+      } finally {
+        await db.manager.closeAll();
+      }
+    });
+
+    it('hands a codec store rows that carry no plain payload', async () => {
+      const db = await makeStoreDb();
+      try {
+        const inner = new LucidStateStore(db);
+        const store = new CodecStateStore(inner, {
+          encode: (value: unknown) => ({
+            sealed: Buffer.from(JSON.stringify(value)).toString('hex'),
+          }),
+          decode: (value: unknown) =>
+            JSON.parse(Buffer.from((value as { sealed: string }).sealed, 'hex').toString()),
+        } as never);
+        const at = new Date(1_000);
+        await store.createRun({
+          id: 'r1',
+          workflow: 'w',
+          workflowVersion: '1',
+          status: 'running',
+          input: { secret: 'run' },
+          createdAt: at,
+          updatedAt: at,
+        } as WorkflowRun);
+        await store.settleTurn?.(
+          'r1',
+          'e1',
+          ['running'],
+          { status: 'suspended', wakeAt: 9_000, updatedAt: new Date(2_000) },
+          {
+            release: 'unlessWakeRequested',
+            insert: [
+              {
+                runId: 'r1',
+                seq: 0,
+                name: 'pay',
+                kind: 'remote',
+                stepId: 'r1:0',
+                status: 'pending',
+                input: { secret: 'step' },
+                attempts: 1,
+                enqueuedAt: at,
+                startedAt: at,
+                finishedAt: at,
+              },
+            ],
+          },
+        );
+        expect(JSON.stringify((await inner.getCheckpoint('r1', 0))?.input)).not.toContain('step');
+        expect((await store.getCheckpoint('r1', 0))?.input).toEqual({ secret: 'step' });
+        const rows = (await store.settleResultsIfPending?.(
+          [{ runId: 'r1', seq: 0, status: 'completed', output: { secret: 'out' }, finishedAt: at }],
+          { lease: { owner: 'e1', leaseUntilMs: 60_000, nowMs: 3_000 } },
+        )) as Array<{ checkpoint: StepCheckpoint; leased?: WorkflowRun }>;
+        const settled = rows[0];
+        expect(JSON.stringify((await inner.getCheckpoint('r1', 0))?.output)).not.toContain('out');
+        expect(settled?.checkpoint.output).toEqual({ secret: 'out' });
+        expect(settled?.leased?.input).toEqual({ secret: 'run' });
       } finally {
         await db.manager.closeAll();
       }

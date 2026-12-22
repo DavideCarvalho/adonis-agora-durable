@@ -36,6 +36,8 @@ class CapturingTransport implements Transport {
 
 /** Runs `before` ahead of the turn's combined suspend write, and counts the calls. */
 class HookedStore extends LucidStateStore {
+  // With the step's row in the suspend itself, the step is only sent after it: nothing can settle before.
+  override readonly foldsTurnWrites = false;
   before: (() => Promise<void>) | undefined;
   combined = 0;
   override async settleTurn(

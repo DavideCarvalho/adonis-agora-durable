@@ -101,7 +101,7 @@ export class CodecStateStore implements StateStore {
   readonly saveCheckpointIfPending?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   /** Forwarded verbatim — a lease carries no payload. Bound only when the inner store has it. */
   readonly releaseRunLockUnlessWakeRequested?: (runId: string, owner: string) => Promise<boolean>;
-  /** Encodes the patch like {@link updateRunIf}. Bound only when the inner store has it. */
+  /** Encodes the patch like {@link updateRunIf}, and the steps like {@link saveCheckpoint}. Bound only when the inner store has it. */
   readonly settleTurn?: (
     runId: string,
     owner: string,
@@ -258,7 +258,14 @@ export class CodecStateStore implements StateStore {
     const settleTurn = inner.settleTurn;
     if (settleTurn) {
       this.settleTurn = (runId, owner, expectedStatuses, patch, opts) =>
-        settleTurn.call(inner, runId, owner, expectedStatuses, this.encRunPatch(patch), opts);
+        settleTurn.call(
+          inner,
+          runId,
+          owner,
+          expectedStatuses,
+          this.encRunPatch(patch),
+          opts.insert ? { ...opts, insert: opts.insert.map((cp) => this.encCp(cp)) } : opts,
+        );
     }
     const beginTurn = inner.beginTurn;
     if (beginTurn) {

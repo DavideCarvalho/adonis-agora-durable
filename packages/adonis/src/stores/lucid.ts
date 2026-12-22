@@ -632,7 +632,7 @@ export class LucidStateStore implements StateStore {
   }
 
   /** See {@link StateStore.foldsTurnWrites}, where {@link canFold}; else each write on its own. */
-  readonly foldsTurnWrites = true;
+  readonly foldsTurnWrites: boolean = true;
 
   /**
    * Whether the grouped step writes apply: a connection they run on, and tables with every later-wave
