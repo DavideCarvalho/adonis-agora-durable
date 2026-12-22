@@ -425,4 +425,21 @@ describe.skipIf(!REDIS_URL)('transport on the native broker', () => {
     await until(() => seqs.length === 3);
     expect(seqs.sort()).toEqual([1, 2, 3]);
   });
+
+  it('answers a 1.x engine where it listens, when only the workers are upgraded', async () => {
+    const prefix = uniqueRedisPrefix('native-workers-first');
+    const old = make(await createBullMQDeps(REDIS_URL), prefix, 'old-engine');
+    const results: StepResult[] = [];
+    old.onResult(async (result) => void results.push(result));
+    old.consumeRepliesFor('old-engine');
+    make(
+      drainingBullMQ(await createRedisBrokerDeps(REDIS_URL), await createBullMQDeps(REDIS_URL)),
+      prefix,
+      'new-worker',
+    ).handle('move.me', async (input) => input);
+    await old.dispatch({ ...task('move.me', 1), replyTo: 'old-engine' });
+    await old.dispatch(task('move.me', 2));
+    await until(() => results.length === 2);
+    expect(results.map((r) => r.output)).toEqual(expect.arrayContaining([{ seq: 1 }, { seq: 2 }]));
+  });
 });

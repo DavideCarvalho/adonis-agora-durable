@@ -1,5 +1,5 @@
 {
   "title": "Transports",
   "icon": "Cable",
-  "pages": ["index", "choosing", "queue", "bullmq", "db", "control-plane", "encrypting-messages"]
+  "pages": ["index", "choosing", "queue", "redis", "bullmq", "db", "control-plane", "encrypting-messages"]
 }

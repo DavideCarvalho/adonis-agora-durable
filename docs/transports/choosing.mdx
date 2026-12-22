@@ -10,6 +10,13 @@ Every transport carries the same `RemoteTask` / `StepResult` JSON, and the engin
 
 This page compares the five drivers side by side. Every cell reflects what the transport's source does today.
 
+## Redis or BullMQ
+
+[`transports.redis()`](/docs/durable/transports/redis) is the default pick on Redis for a fleet that runs
+durable 2.0 everywhere. It behaves as the `bullmq` column below says, with three differences: it needs no
+`bullmq` package, it uses about a tenth of the Redis commands, and NestJS and Python workers cannot join
+it. Pick `bullmq` when they have to.
+
 ## Capability matrix
 
 ✅ supported · ⚠️ partial or conditional (see the numbered note) · ❌ not supported · n/a does not apply

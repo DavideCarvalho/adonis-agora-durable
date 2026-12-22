@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
   type BullMQDeps,
@@ -873,15 +874,41 @@ export async function createRedisBrokerDeps(
   };
 }
 
+/** The queues a worker answers on: results, decisions, step events (never a task queue). */
+const ANSWER_QUEUE = /^(?!.*-tasks-).*-(results|decisions|step-events)$/;
+
 /**
  * `native`, whose workers also take what is on the BullMQ queues of the same names: the messages 1.x
- * processes still send during a rolling upgrade, and the ones they left behind.
+ * processes still send during a rolling upgrade, and the ones they left behind. A message taken from
+ * BullMQ is answered on BullMQ, where the engine that sent it, upgraded or not, is listening.
  */
 export function drainingBullMQ(native: BullMQDeps, bullmq: BullMQDeps): BullMQDeps {
+  const fromBullMQ = new AsyncLocalStorage<true>();
   return {
     ...native,
+    makeQueue: (name) => {
+      const queue = native.makeQueue(name);
+      if (!ANSWER_QUEUE.test(name)) return queue;
+      let old: QueueLike | undefined;
+      const add = queue.add.bind(queue);
+      const close = queue.close.bind(queue);
+      queue.add = (job, data, opts) => {
+        if (!fromBullMQ.getStore()) return add(job, data, opts);
+        old ??= bullmq.makeQueue(name);
+        return old.add(job, data, opts);
+      };
+      queue.close = () => Promise.all([close(), old?.close()]);
+      return queue;
+    },
     makeWorker: (name, process, opts) => {
-      const both = [native, bullmq].map((deps) => deps.makeWorker(name, process, opts));
+      const both = [
+        native.makeWorker(name, process, opts),
+        bullmq.makeWorker(
+          name,
+          (job, token) => fromBullMQ.run(true, () => process(job, token)),
+          opts,
+        ),
+      ];
       const worker: WorkerLike = {
         get concurrency() {
           return both[0]?.concurrency;

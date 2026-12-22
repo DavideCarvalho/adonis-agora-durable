@@ -1,0 +1,100 @@
+---
+title: Redis transport
+description: transports.redis() runs steps on worker processes over Redis Streams, with ioredis alone. It is the fastest transport, and only durable 2.0 speaks its wire format.
+icon: Zap
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+`transports.redis()` sends steps and workflow tasks to your workers over Redis Streams. It gives the
+same guarantees as [`transports.bullmq()`](/docs/durable/transports/bullmq) and takes the same options,
+but a dispatched step costs about 11 Redis commands instead of 80 to 120.
+
+<Callout type="warn">
+  Only durable 2.0 and later understand this transport. Use
+  [`transports.bullmq()`](/docs/durable/transports/bullmq) when NestJS or Python workers share the
+  Redis. Coming from BullMQ? Read [Moving from BullMQ](#moving-from-bullmq) first.
+</Callout>
+
+## Setup
+
+Install `ioredis`. The `bullmq` package is not needed. The Redis server must be 6.2 or later.
+
+```ts title="config/durable.ts"
+import { defineConfig, transports } from '@adonis-agora/durable'
+
+export default defineConfig({
+  transport: 'redis',
+  transports: {
+    redis: transports.redis({
+      connection: { host: '127.0.0.1', port: 6379 },
+      concurrency: 16,
+    }),
+  },
+})
+```
+
+`connection` takes a URL, ioredis options or an ioredis `Redis` instance. Redis Cluster is not supported.
+
+As with BullMQ, give Redis a `noeviction` policy: an evicted queue key is lost work.
+
+## Options
+
+Everything `transports.bullmq()` accepts works here, except its queue layouts (`taskQueues` and
+`taskQueueDrain`). These are specific to this transport, or have another meaning:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `leaseMs` | `30_000` | How long a worker that went silent keeps the messages it was running. A live worker renews them every third of it. |
+| `stalledInterval` | `30_000` | How often each worker looks for the messages of silent workers. |
+| `drainDelay` | `30` | Seconds a read waits on an empty queue before it is sent again. A new message ends the wait at once. |
+| `drainBullMQ` | `false` | Also take what is on the BullMQ queues. See [Moving from BullMQ](#moving-from-bullmq). |
+
+## Guarantees
+
+- **Delivery is at least once.** A message leaves the queue only when its handler finished.
+- **A crashed worker's steps run again** on another worker after `leaseMs`, plus up to one
+  `stalledInterval`: 30 to 60 seconds by default. A step whose worker dies twice is failed, and its
+  retries apply.
+- **A clean shutdown gives work back at once**, without counting an attempt.
+- **The same dispatch is not queued twice.** Sending a step again while it waits, runs, or finished in
+  the last two minutes adds nothing.
+- **A failed result delivery is retried** 5 times with exponential backoff. After that, the message is
+  kept for a day in the queue's `:x` stream (at most about 1000 per queue).
+- **Priority:** among steps sent with a `priority`, the most urgent goes first. Steps without one keep
+  their place in line.
+
+## Moving from BullMQ
+
+The two transports use different keys, so a process on one never sees the other's messages.
+`drainBullMQ` bridges them during a rolling deploy: a process with it on sends on the new transport, and
+takes work from both.
+
+1. Upgrade every process to 2.0, still on `transports.bullmq()`. Nothing on the wire changes in this
+   step, so you can roll back.
+2. Switch to `transports.redis({ drainBullMQ: true })`, keeping the same `prefix` and `namespace`. Deploy
+   workers before engines: a step sent on the new transport waits until a worker on it is up.
+3. When every process is switched and the BullMQ queues are empty, remove `drainBullMQ` and the `bullmq`
+   package.
+
+While `drainBullMQ` is on, each worker holds connections to both, and can run up to `concurrency` steps
+from each.
+
+To roll back after step 2, let the new queues empty first: nothing on `transports.bullmq()` reads them.
+
+## What is in Redis
+
+Each queue keeps its keys under one hash tag, `{durable:<queue>}`:
+
+| Key | Holds |
+| --- | --- |
+| `:s` | The stream. Its consumer group `w` tracks what is running. |
+| `:j:<id>` | A dispatch that is queued, or finished recently. |
+| `:z` | Messages waiting for a retry or a delay. |
+| `:p`, `:n`, `:b` | Messages with a priority. |
+| `:x` | Messages given up on. |
+
+```bash
+redis-cli XLEN '{durable:durable-tasks-charge-card}:s'       # queued and running
+redis-cli XPENDING '{durable:durable-tasks-charge-card}:s' w # running
+```
