@@ -1053,7 +1053,7 @@ export class LucidStateStore implements StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ): Promise<boolean> {
     // One guarded UPDATE: the row-level compare-and-set is atomic on every dialect, so a result or a
     // re-dispatch committed since the caller's read makes this match nothing.
@@ -1064,7 +1064,7 @@ export class LucidStateStore implements StateStore {
       .andWhere('status', 'pending');
     if (expectedWakeAt == null) query.whereNull('wake_at');
     else query.andWhere('wake_at', expectedWakeAt);
-    return rowsAffected(await query.update({ wake_at: wakeAt })) > 0;
+    return rowsAffected(await query.update({ wake_at: wakeAt ?? null })) > 0;
   }
 
   async saveCheckpointsIfPending(checkpoints: StepCheckpoint[]): Promise<boolean[]> {

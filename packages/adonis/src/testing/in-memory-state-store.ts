@@ -506,11 +506,12 @@ export class InMemoryStateStore implements StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ): Promise<boolean> {
     const row = this.checkpoints.get(this.key(runId, seq));
     if (row?.status !== 'pending' || row.wakeAt !== expectedWakeAt) return false;
-    row.wakeAt = wakeAt;
+    if (wakeAt === undefined) delete row.wakeAt;
+    else row.wakeAt = wakeAt;
     return true;
   }
 

@@ -69,7 +69,9 @@ export function capture(db: Database) {
     /** The statements that wrote a checkpoint row. */
     checkpointWrites: () =>
       sent.filter(
-        (q) => /^\s*(insert|update)/i.test(q.sql) && /durable_step_checkpoints/.test(q.sql),
+        (q) =>
+          /^\s*(insert|update|with \w+ as \((\s*insert|\s*update))/i.test(q.sql) &&
+          /durable_step_checkpoints/.test(q.sql),
       ),
     bytesSent: (qs: Array<{ bindings: unknown[] }>) =>
       qs.reduce((n, q) => n + textSize(q.bindings), 0),

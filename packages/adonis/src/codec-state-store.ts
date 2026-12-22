@@ -109,7 +109,7 @@ export class CodecStateStore implements StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ) => Promise<boolean>;
   /** Encodes each settlement's `output` (and `events`/`error` under `extended` coverage) like
    *  {@link saveCheckpoint}. Bound only when the inner store has it. */

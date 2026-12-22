@@ -274,7 +274,10 @@ describe.each(backends)('crash recovery on $name', (backend) => {
     void a.engine.start('Test', {}, 'r1');
     await until(() => a.dead());
     await until(async () => (await store.listCheckpoints('r1')).length === 1);
-    expect((await store.getRun('r1'))?.status).toBe('running');
+    // The step's row went in with the suspend where the store folds the two, else before it.
+    expect((await store.getRun('r1'))?.status).toBe(
+      store.foldsTurnWrites ? 'suspended' : 'running',
+    );
 
     // Lease lapsed: B's recovery finds the orphan.
     await tickAt(b.engine, LEASE_MS + 1_000);
@@ -406,6 +409,12 @@ describe.each(backends)('crash recovery on $name', (backend) => {
 
   it('resumes a run whose result settled mid-turn on a pod that died after parking it', async () => {
     const { store, a, b } = await setup();
+    // Where the step is only sent once the run has parked, no result can land mid-turn.
+    if (store.foldsTurnWrites) {
+      await close?.();
+      close = undefined;
+      return;
+    }
     live = [b.engine];
     for (const { engine } of [a, b]) {
       engine.register('Test', '1', async (ctx) => ctx.step(STEP, {}));
@@ -441,6 +450,8 @@ describe.each(backends)('crash recovery on $name', (backend) => {
     await a.engine.start('Test', {}, 'r1');
     await parked(store, 'r1');
 
+    // Seconds after the send, in real time the test does not wait for.
+    await (a.engine as unknown as { confirmSends(ms: number): Promise<void> }).confirmSends(0);
     // The step runs long: reconcile wakes and recovery passes come and go on both pods.
     for (let i = 0; i < 3; i += 1) {
       await tickAt(b.engine, RECONCILE_MS + 1_000);
@@ -448,5 +459,18 @@ describe.each(backends)('crash recovery on $name', (backend) => {
     }
     expect([...a.transport.dispatched, ...b.transport.dispatched]).toHaveLength(1);
     expect((await store.getRun('r1'))?.status).toBe('suspended');
+  });
+
+  it('does not re-dispatch a slow step of a pod that went away cleanly', async () => {
+    const { store, a, b } = await setup();
+    live = [b.engine];
+    for (const { engine } of [a, b]) {
+      engine.register('Test', '1', async (ctx) => ctx.step(STEP, {}));
+    }
+    await a.engine.start('Test', {}, 'r1');
+    await parked(store, 'r1');
+    await a.engine.drain();
+    for (let i = 0; i < 2; i += 1) await tickAt(b.engine, RECONCILE_MS + 1_000);
+    expect(b.transport.dispatched).toHaveLength(0);
   });
 });

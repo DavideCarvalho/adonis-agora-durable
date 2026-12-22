@@ -721,7 +721,7 @@ export interface StateStore {
    */
   saveCheckpointsIfPending?(checkpoints: StepCheckpoint[]): Promise<boolean[]>;
   /**
-   * Renew a dispatched step's lease: set the checkpoint's `wakeAt` to `wakeAt`, but only while the row
+   * Renew (or, with `undefined`, clear) a dispatched step's lease: set the checkpoint's `wakeAt` to `wakeAt`, but only while the row
    * at `(runId, seq)` is still `pending` AND its `wakeAt` still equals `expectedWakeAt` (`undefined`
    * = absent); every other column stays as stored. Resolves whether it wrote. The engine renews a
    * step's lease from a worker heartbeat with a read followed by this write, and in between another
@@ -736,7 +736,7 @@ export interface StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ): Promise<boolean>;
   /**
    * Settle step results onto their checkpoints: per entry and in input order, while the row at
@@ -779,7 +779,8 @@ export interface StateStore {
    * {@link SettleTurnOptions.insert} (the next step's `pending` row, with the suspend that waits on
    * it), and {@link settleResultsIfPending} honours `opts.lease`: having settled a result, take the
    * lease of its run when the run is `suspended` and unleased, in the same atomic step. `opts.lease`
-   * comes with results of ONE run. That halves the commits of a dispatched step.
+   * comes with results of ONE run. That halves the commits of a dispatched step. Needs
+   * {@link renewCheckpointLease}.
    *
    * Optional: with it absent the engine writes the row, and takes the lease, on their own.
    */
