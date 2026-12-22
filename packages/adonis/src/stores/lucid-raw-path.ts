@@ -41,6 +41,13 @@ interface KnexLike {
   emit?(event: string, payload: unknown): boolean;
 }
 
+/** One statement's answer. */
+export interface RawResult {
+  rows: Record<string, unknown>[];
+  count: number;
+  insertId?: number;
+}
+
 export type RawDialect = 'sqlite' | 'mysql';
 
 /** Cached prepared statements per SQLite connection. */
@@ -66,10 +73,7 @@ export class LucidRawPath {
   }
 
   /** Run one statement; resolves its rows (a reader) and the affected-row count. */
-  async run(
-    sql: string,
-    values: unknown[],
-  ): Promise<{ rows: Record<string, unknown>[]; count: number; insertId?: number }> {
+  async run(sql: string, values: unknown[]): Promise<RawResult> {
     this.knex.emit?.('query', { method: 'raw', sql, bindings: values });
     const connection = await this.knex.client.acquireConnection();
     try {
@@ -96,10 +100,7 @@ export class LucidRawPath {
       const result = await new Promise<unknown>((resolve, reject) => {
         conn.query({ sql, values }, (err, res) => (err ? reject(err) : resolve(res)));
       });
-      if (Array.isArray(result))
-        return { rows: result as Record<string, unknown>[], count: result.length };
-      const ok = result as { affectedRows?: number; insertId?: number };
-      return { rows: [], count: Number(ok.affectedRows ?? 0), insertId: Number(ok.insertId ?? 0) };
+      return mysqlResult(result);
     } finally {
       await this.knex.client.releaseConnection(connection);
     }
@@ -107,6 +108,38 @@ export class LucidRawPath {
 
   async rows(sql: string, values: unknown[]): Promise<Record<string, unknown>[]> {
     return (await this.run(sql, values)).rows;
+  }
+
+  /**
+   * MySQL only: run `fn` inside one transaction on one connection. A throw rolls back. The
+   * connection goes back to the pool only once the transaction ended.
+   */
+  async mysqlTransaction<T>(
+    fn: (exec: (sql: string, values: unknown[]) => Promise<RawResult>) => Promise<T>,
+  ): Promise<T> {
+    if (this.dialect !== 'mysql') throw new Error('mysqlTransaction is MySQL-only');
+    const connection = (await this.knex.client.acquireConnection()) as MysqlConnection;
+    const exec = async (sql: string, values: unknown[]): Promise<RawResult> => {
+      this.knex.emit?.('query', { method: 'raw', sql, bindings: values });
+      return mysqlResult(
+        await new Promise<unknown>((resolve, reject) => {
+          connection.query({ sql, values }, (err, res) => (err ? reject(err) : resolve(res)));
+        }),
+      );
+    };
+    try {
+      await exec('start transaction', []);
+      try {
+        const out = await fn(exec);
+        await exec('commit', []);
+        return out;
+      } catch (error) {
+        await exec('rollback', []).catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      await this.knex.client.releaseConnection(connection);
+    }
   }
 
   /**
@@ -154,6 +187,15 @@ export class LucidRawPath {
       await this.knex.client.releaseConnection(connection);
     }
   }
+}
+
+/** What a `mysql2` query answered, as rows or as an affected-row count. */
+function mysqlResult(result: unknown): RawResult {
+  if (Array.isArray(result)) {
+    return { rows: result as Record<string, unknown>[], count: result.length };
+  }
+  const ok = result as { affectedRows?: number; insertId?: number };
+  return { rows: [], count: Number(ok.affectedRows ?? 0), insertId: Number(ok.insertId ?? 0) };
 }
 
 /** better-sqlite3 binds numbers, strings, bigints, buffers and null: booleans become 0/1. */

@@ -14,6 +14,7 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleLease,
   SettleTurnOptions,
   SignalWaiter,
   StateStore,
@@ -117,7 +118,10 @@ export class CodecStateStore implements StateStore {
    *  back. Bound only when the inner store has it. */
   readonly settleResultsIfPending?: (
     results: StepResultSettlement[],
+    opts?: { lease?: SettleLease | undefined },
   ) => Promise<(SettledStepResult | null)[]>;
+  /** The inner store's. */
+  readonly foldsTurnWrites?: boolean | undefined;
   /** Encodes like {@link saveCheckpoint}. Bound only when the inner store has it. */
   readonly insertCheckpointIfAbsent?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   /** Passed through (no payloads). Bound only when the inner store has it. */
@@ -255,16 +259,24 @@ export class CodecStateStore implements StateStore {
     }
     const settleResults = inner.settleResultsIfPending;
     if (settleResults) {
-      this.settleResultsIfPending = async (results) =>
+      this.settleResultsIfPending = async (results, opts) =>
         (
           await settleResults.call(
             inner,
             results.map((r) => this.encSettlement(r)),
+            opts,
           )
         ).map((settled) =>
-          settled ? { ...settled, checkpoint: this.decCp(settled.checkpoint) } : null,
+          settled
+            ? {
+                ...settled,
+                checkpoint: this.decCp(settled.checkpoint),
+                ...(settled.leased ? { leased: this.decRun(settled.leased) as WorkflowRun } : {}),
+              }
+            : null,
         );
     }
+    this.foldsTurnWrites = inner.foldsTurnWrites;
     const insertIfAbsent = inner.insertCheckpointIfAbsent;
     if (insertIfAbsent) {
       this.insertCheckpointIfAbsent = (cp) => insertIfAbsent.call(inner, this.encCp(cp));
@@ -471,7 +483,13 @@ export class CodecStateStore implements StateStore {
     const next = { ...patch };
     if ('input' in patch) next.input = this.enc(patch.input);
     if ('output' in patch) next.output = this.enc(patch.output);
-    return this.inner.settleTurn(runId, owner, expectedStatuses, next, opts);
+    return this.inner.settleTurn(
+      runId,
+      owner,
+      expectedStatuses,
+      next,
+      opts.insert ? { ...opts, insert: opts.insert.map((cp) => this.encCp(cp)) } : opts,
+    );
   }
 
   updateRunIf(

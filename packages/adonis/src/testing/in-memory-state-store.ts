@@ -15,6 +15,7 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleLease,
   SettleTurnOptions,
   SignalWaiter,
   StateStore,
@@ -147,7 +148,9 @@ export class InMemoryStateStore implements StateStore {
   // whole suite): many specs pin the store calls the engine makes without them.
   readonly settleResultsIfPending?: (
     results: StepResultSettlement[],
+    opts?: { lease?: SettleLease | undefined },
   ) => Promise<(SettledStepResult | null)[]>;
+  readonly foldsTurnWrites?: boolean;
   readonly insertCheckpointIfAbsent?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   readonly claimPendingRuns?: (
     limit: number,
@@ -163,7 +166,23 @@ export class InMemoryStateStore implements StateStore {
       opts.roundTripMethods ??
       (typeof process !== 'undefined' && process.env.DURABLE_TEST_ROUND_TRIP_METHODS === '1');
     if (this.roundTripMethods) {
-      this.settleResultsIfPending = (results) => this.settleResultsFallback(results);
+      this.foldsTurnWrites = true;
+      this.settleResultsIfPending = async (results, opts) => {
+        const settled = await this.settleResultsFallback(results);
+        const first = settled.find((s) => s !== null);
+        const lease = opts?.lease;
+        if (!lease || !first || first.run.status !== 'suspended') return settled;
+        const { runId } = first.checkpoint;
+        const run = this.runs.get(runId);
+        const mine =
+          lease.namespaces === undefined ||
+          lease.namespaces.some((ns) => namespaceMatches(run?.namespace, ns));
+        const leased = mine
+          ? await this.lockAndGetFallback(runId, lease.owner, lease.leaseUntilMs, lease.nowMs)
+          : null;
+        if (leased) first.leased = leased;
+        return settled;
+      };
       this.insertCheckpointIfAbsent = (cp) => this.insertIfAbsentFallback(cp);
       this.claimPendingRuns = async (limit, owner, until, now, namespace) => {
         const claimed: WorkflowRun[] = [];
@@ -352,6 +371,10 @@ export class InMemoryStateStore implements StateStore {
   ): Promise<TurnSettle> {
     const applied = await this.updateRunIf(runId, expectedStatuses, patch);
     if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    const inserted: number[] = [];
+    for (const cp of opts.insert ?? []) {
+      if (await this.insertIfAbsentFallback(cp)) inserted.push(cp.seq);
+    }
     let released = true;
     if (opts.release === 'always') await this.releaseRunLock(runId, owner);
     else released = await this.releaseRunLockUnlessWakeRequested(runId, owner);
@@ -368,7 +391,14 @@ export class InMemoryStateStore implements StateStore {
           prefix: [...this.signalWaiters.keys()].some((t) => t.startsWith(probe.prefix)),
         }
       : undefined;
-    return { applied: true, released, settledSeqs, woken, ...(waiters ? { waiters } : {}) };
+    return {
+      applied: true,
+      released,
+      settledSeqs,
+      woken,
+      ...(waiters ? { waiters } : {}),
+      ...(opts.insert ? { inserted } : {}),
+    };
   }
 
   async pullRunWakesIn(runIds: string[], wakeAt: number): Promise<void> {
