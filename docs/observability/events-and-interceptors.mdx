@@ -28,6 +28,8 @@ const unsubscribe = engine.subscribe((event) => {
 
 A listener that throws cannot break workflow execution — the engine isolates each delivery — but it runs synchronously on the engine's emit, so it can still slow the run down. Keep the body cheap and hand anything expensive to a queue. The engine does not await a listener: if you pass an `async` function, catch its errors yourself, or a rejection surfaces as an `unhandledRejection`.
 
+A listener sees the run as it was at the event, not a guarantee about the row afterwards. From the next 1.x minor, a turn's terminal write releases the run's lease in the same statement, so by the time `run.completed` or `run.failed` is delivered the run is already unleased. Another instance's next action (a lifecycle publish, which holds its own short lease under an owner containing `#lifecycle#`) may lease it again. Before, the release came right after the event, so a handler's async store read already raced it. Read the run in the listener when you need its current state, and don't infer anything from `lockedBy`.
+
 ### Events from other instances
 
 With a [control plane](/docs/durable/transports/control-plane) configured, every instance also receives the lifecycle events every **other** instance produced. That is what lets a dashboard pod live-tail a run executing on a worker pod. A listener therefore sees two kinds of event: the ones its own engine emitted, and copies re-delivered from the fleet. Anything that **records or counts** events (a metric, an audit row, a trace) should keep only the local ones, or a three-pod fleet records every event three times:

@@ -1,0 +1,91 @@
+---
+title: Performance
+description: Engine CPU, statements and wake latency per dialect, measured from 1.7.0 to the next 1.x minor, and the knobs that trade them.
+icon: Gauge
+---
+
+The next 1.x minor makes the engine cheaper per workflow on Postgres, MySQL and SQLite without changing its architecture, its persisted format or any default. The numbers below are measured, not estimated. The full tables, with ranges, latency percentiles, the intermediate builds and how each change was measured on its own, are in [`bench/results-1x-optimization.md`](https://github.com/DavideCarvalho/adonis-agora-durable/blob/master/packages/adonis/bench/results-1x-optimization.md) in the repository.
+
+## How it was measured
+
+- **Builds:** `@adonis-agora/durable` 1.7.0 against the next 1.x minor, each built the same way and run by the same bench script.
+- **Interleaving:** 5 rounds, alternating the builds each round, and the cells give the median. The machine is shared, so **engine CPU time per workflow** (`process.cpuUsage` of the engine process) is the headline metric: it is much steadier than wall-clock.
+- **Environment:** the benches and the database containers are pinned to the same 4 CPUs. Versions: Postgres 17, MySQL 8.4, SQLite 3 through `better-sqlite3` (a WAL file), Redis 7, Node 24.
+- **In-process benches** (`bench/primitives.mjs`): 200 workflows each, 16 concurrent starters, the in-process dispatcher and no broker.
+- **Dispatched bench** (`bench/dispatched-steps.mjs`): 300 five-step workflows, every step a dispatched `ctx.step`, one engine and 4 BullMQ step workers.
+- **Wake benches** (`bench/wakeups.mjs`): a real `durable:work`-style loop with its 1 s tick.
+
+## Engine CPU per workflow
+
+Lower is better. ms of engine CPU per workflow, 1.7.0 → next 1.x minor:
+
+| Workload | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| empty workflow (the run lifecycle alone) | 2.44 → 1.00 (−59%) | 3.13 → 1.90 (−39%) | 1.89 → 0.79 (−58%) |
+| 10 sequential `ctx.localStep`s | 6.24 → 3.06 (−51%) | 7.81 → 4.54 (−42%) | 5.62 → 2.05 (−64%) |
+| 3 × `ctx.sleep` | 4.86 → 2.94 (−40%) | 6.71 → 4.87 (−27%) | 3.79 → 2.47 (−35%) |
+| 3 × `ctx.waitForSignal` | 4.81 → 3.16 (−34%) | 6.11 → 4.14 (−32%) | 3.50 → 1.75 (−50%) |
+| 3 × `ctx.child` | 12.2 → 8.25 (−32%) | 15.8 → 11.7 (−26%) | 12.5 → 7.46 (−40%) |
+| five dispatched steps (BullMQ) | 8.54 → 6.37 (−25%) | 14.3 → 10.7 (−25%) | 8.42 → 4.89 (−42%) |
+
+Throughput of the dispatched bench went from 98.5 to 118 workflows/s on Postgres (+20%), 34.0 to 45.2 on MySQL (+33%) and 118 to 157 on SQLite (+33%). Wall-clock numbers move more between rounds than CPU does.
+
+## SQL statements
+
+Fewer statements per workflow (empty workflow / 10 local steps):
+
+| | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| empty workflow | 13.9 → 3.0 | 13.9 → 7.0 | 13.8 → 7.0 |
+| 10 local steps | 44.0 → 23.0 | 44.0 → 27.0 | 43.8 → 27.0 |
+| per dispatched step | 9.03 → 4.61 | 12.0 → 8.58 | 13.0 → 5.41 |
+
+MySQL has no `RETURNING`, so a few writes stay two statements there. SQLite runs in process, so its statements cost CPU in the engine's own process rather than round trips. See [The per-step statements](/docs/durable/stores/lucid#the-per-step-statements).
+
+## Grouped step writes
+
+A dispatched step used to cost four commits. It now costs two: its row is written with the suspend that
+waits on it, and its result with the lease of the next turn. Under load, those writes are also grouped
+across runs, so many runs share a commit.
+
+| Dispatched steps on BullMQ, before → after | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| Workflows/s (5 steps each, 32 at once) | 84 → 230 | 44 → 107 | 160 → 205 |
+| Time per step, one at a time | 9.6 → 9.3 ms | 19.9 → 15.1 ms | 4.8 → 4.2 ms |
+| Engine CPU per workflow, under load | 6.8 → 3.2 ms | 12.9 → 6.9 ms | 5.0 → 3.6 ms |
+| SQL statements per step, under load | 4.6 → 0.7 | 8.7 → 6.7 | 5.4 → 7.6 |
+
+"Before" is this same release without the grouping. Medians of 3 to 6 interleaved rounds on a busy
+machine, so read the times as ratios. SQLite's count goes up because it includes the `BEGIN`/`COMMIT`
+around each group. Tables that miss a column added in a later release keep the separate writes: run the
+[schema update](/docs/durable/stores/lucid) to get the gain.
+
+## Wake latency and idle cost
+
+With a real worker loop (1 s tick):
+
+| | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| a sleep's wake, after its due time (p50) | 967 → 13 ms | 972 → 21 ms | 953 → 3.7 ms |
+| idle polling, statements per minute | 318 → 318 | 438 → 438 | 318 → 318 |
+
+The sleep wake comes from [in-process timer wakes](/docs/durable/concepts/sleep-and-signals#in-process-timer-wakes). Idle cost is unchanged by default.
+
+With [`wakeups: 'push'`](/docs/durable/stores/lucid#push-wakeups-postgres-listennotify) (Postgres, opt-in), on the next 1.x minor:
+
+| | poll (default) | push |
+| --- | --- | --- |
+| a run started on another process, start → completed (p50) | 863 ms | 10.9 ms |
+| idle worker, statements per minute | 318 | 93 |
+| idle worker, CPU ms per minute | 296 | 96 |
+
+## Knobs
+
+| Option | Default | Trade |
+| --- | --- | --- |
+| [`wakeups`](/docs/durable/api-reference#durableconfig) | `'poll'` | `'push'` (Postgres): cross-process pickup in milliseconds and less idle polling, for one extra connection per process. |
+| [`timerWakeHorizonMs`](/docs/durable/api-reference#durableconfig) | 5 min | Sleeps due within it wake from the suspending process within milliseconds. `0` leaves every wake to the poll. |
+| [`trackStepStart`](/docs/durable/concepts/workflows-and-steps#in-flight-visibility) | `true` | `false` halves a local step's checkpoint writes. `{ afterMs }` keeps the `running` marker only for steps that run long. |
+| [`preparedStatements`](/docs/durable/stores/lucid#prepared-statements) | off | Postgres parses each per-step statement once per connection. Needs a direct connection or PgBouncer 1.21+. |
+
+A custom store can get the turn-level savings through the optional [`beginTurn` / `settleTurn`](/docs/durable/stores#optional-turn-methods-beginturn--settleturn) methods. What changes observably is listed in the [upgrade notes](/docs/durable/troubleshooting#upgrade-notes-the-next-1x-minor-performance).

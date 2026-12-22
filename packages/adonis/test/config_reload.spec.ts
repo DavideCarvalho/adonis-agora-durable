@@ -3,6 +3,7 @@ import { configProvider } from '@adonisjs/core';
 import type { ApplicationService } from '@adonisjs/core/types';
 import { afterEach, describe, expect, it } from 'vitest';
 import DurableProvider from '../providers/durable_provider.js';
+import { CodecStateStore } from '../src/codec-state-store.js';
 import {
   type DurableConfig,
   defineConfig,
@@ -357,5 +358,114 @@ describe('live config reload (config/durable.ts)', () => {
       await new Promise((r) => setTimeout(r, 5));
     }
     expect(runs.length).toBeGreaterThan(0);
+  });
+});
+
+describe('reload and push wakeups', () => {
+  it('moves the engine to the new wake bus and closes the old one', async () => {
+    const buses: Array<{ listeners: Set<() => void>; closed: boolean }> = [];
+    class BusStore extends InMemoryStateStore {
+      createWakeBus() {
+        const bus = { listeners: new Set<() => void>(), closed: false };
+        buses.push(bus);
+        return {
+          publish: async () => undefined,
+          subscribe: (listener: () => void) => {
+            bus.listeners.add(listener);
+            return () => bus.listeners.delete(listener);
+          },
+          close: async () => {
+            bus.closed = true;
+          },
+        };
+      }
+    }
+    const make = (wakeups: 'push' | 'poll') =>
+      defineConfig({
+        store: 'mem',
+        stores: { mem: (() => new BusStore()) as never },
+        transport: 'fake',
+        transports: { fake: (() => new FakeTransport()) as never },
+        wakeups,
+        timerWakeHorizonMs: wakeups === 'push' ? 1_000 : 0,
+      } as DurableConfig);
+    let config = make('push');
+    const { app } = makeApp(() => config);
+    const provider = new DurableProvider(app);
+    provider.register();
+    const engine = (await app.container.make(WorkflowEngine)) as WorkflowEngine;
+    expect(engine.pushWakeups).toBe(true);
+    expect(buses[0]?.listeners.size).toBe(1);
+
+    await engine.reload(make('push'));
+    expect(buses.map((b) => [b.listeners.size, b.closed])).toEqual([
+      [0, true],
+      [1, false],
+    ]);
+
+    config = make('poll');
+    await engine.reload();
+    expect(engine.pushWakeups).toBe(false);
+    expect(buses[1]).toMatchObject({ closed: true });
+    expect((engine as unknown as { timerWakeHorizonMs: number }).timerWakeHorizonMs).toBe(0);
+    await provider.shutdown();
+  });
+
+  it('a worker in a console process listens once its loop starts, and still after a reload', async () => {
+    const buses: Array<{ listening: boolean }> = [];
+    const transports: FakeTransport[] = [];
+    class BusStore extends InMemoryStateStore {
+      createWakeBus(o?: { listen?: boolean }) {
+        const bus = {
+          listening: o?.listen !== false,
+          startListening() {
+            bus.listening = true;
+          },
+          publish: async () => undefined,
+          subscribe: () => () => undefined,
+          close: async () => undefined,
+        };
+        buses.push(bus);
+        return bus;
+      }
+    }
+    const make = () =>
+      baseConfig({
+        // A codec store carries the wake bus of the store it wraps.
+        stores: {
+          mem: async () =>
+            new CodecStateStore(new BusStore(), {
+              encode: (v: unknown) => v,
+              decode: (v: unknown) => v,
+            } as never),
+        } as never,
+        transports: {
+          fake: async () => {
+            const transport = new FakeTransport();
+            transports.push(transport);
+            return transport;
+          },
+        } as never,
+        wakeups: 'push',
+      });
+    const { app, container } = makeApp(make, 'console');
+    const provider = new DurableProvider(app);
+    booted.push(provider);
+    provider.register();
+    const engine = (await container.make(WorkflowEngine)) as WorkflowEngine;
+    // A one-off command: publishes only, and does not count as pushed to.
+    expect(buses.map((b) => b.listening)).toEqual([false]);
+    expect(engine.pushWakeups).toBe(false);
+
+    engine.startConsumers(); // what `durable:work` does
+    expect(buses[0]?.listening).toBe(true);
+    expect(engine.pushWakeups).toBe(true);
+
+    await engine.reload();
+    expect(buses[1]?.listening).toBe(true);
+    expect(transports.map((t) => [t.deferred, t.started])).toEqual([
+      [true, true],
+      [true, true],
+    ]);
   });
 });

@@ -223,6 +223,18 @@ The `step.started` event fires either way; the flag only gates the extra checkpo
 on hot paths with many short local steps to halve their checkpoint writes, at the cost of in-flight
 visibility that survives a page reload.
 
+To keep the marker for long steps only, pass `{ afterMs }`: the `running` checkpoint is written once
+the step has been running that long, and never for a step that settles sooner.
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  trackStepStart: { afterMs: 1_000 }, // a running marker only for steps past 1 s
+})
+```
+
+`{ afterMs: 0 }` is the same as `true`, and a negative `afterMs` throws when the engine is built. The default stays `true`.
+`{ afterMs }` arrives in the next 1.x minor.
+
 ## Singleton workflows: one run per key
 
 Some workflows must not run concurrently *for the same subject*. Two syncs for one shop racing each other

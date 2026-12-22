@@ -121,7 +121,7 @@ Better still, use the built-in `compensate` option ([Sagas](/docs/durable/reliab
 
 **Symptom:** `ctx.sleep` never wakes, a retry backoff never retries, a `{ timeoutMs }` signal wait never times out, an `executionTimeout` never cancels, or a scheduled workflow never starts.
 
-**Cause:** all of them are driven by the worker loop's phases (`resumeDueTimers`, `sweepTimeouts`, schedules), not by in-process timers. A web process does not run that loop unless you ask it to:
+**Cause:** all of them are driven by the worker loop's phases (`resumeDueTimers`, `sweepTimeouts`, schedules). The [in-process timer wakes](/docs/durable/concepts/sleep-and-signals#in-process-timer-wakes) of the next 1.x minor only speed up a sleep that is due soon on the instance that suspended it; they are a hint, never the only wake. A web process does not run that loop unless you ask it to:
 
 - no `node ace durable:work` process, and no `worker: { embedded: true }`;
 - `worker.embedded` set, but the process is not the `web` environment (the embedded loop deliberately never starts in a console process);
@@ -323,6 +323,24 @@ In a pnpm workspace with injected workspace packages, this usually means a peer 
 ```
 
 Then run `pnpm install` again and check that `pnpm why @adonis-agora/durable` (or `pnpm-lock.yaml`) shows a single variant.
+
+## Upgrade notes: the next 1.x minor (performance)
+
+The next 1.x minor makes the engine cheaper per workflow on every dialect (see [Performance](/docs/durable/performance)). Nothing in it needs a migration, a new store method or a config change, and no default changes. Instances of 1.7 and of this release can share a database, Redis and queues, so a rolling deploy and a rollback are safe. What you can observe differently:
+
+- **The lease is released in the terminal write** of a turn that completes or fails its run (a cancel that compensates and continue-as-new still release it right after). By the time `run.completed` / `run.failed` reaches a listener, the run is already unleased, or leased by another instance's lifecycle publish (`…#lifecycle#…`). See [`engine.subscribe`](/docs/durable/observability/events-and-interceptors#enginesubscribe--the-lifecycle-event-stream).
+- **`getRun` right after `start()` may read `running` sooner.** When the store implements [`beginTurn`](/docs/durable/stores#optional-turn-methods-beginturn--settleturn) (the Lucid store does), the `pending` → `running` flip happens in the statement that takes the lease, before the body runs. A `getRun` right after `start()` was already timing-dependent. `run.started` is still emitted once per run. Use `waitForRun` for a state you need.
+- **Sleeps wake from the instance that suspended them.** A timer due within `timerWakeHorizonMs` (5 min) is woken in process, within milliseconds of its due time, instead of on the next poll; with a run queue it is enqueued. `timerWakeHorizonMs: 0` restores poll-only wakes. See [In-process timer wakes](/docs/durable/concepts/sleep-and-signals#in-process-timer-wakes).
+- **A drain can take slightly longer.** `drain()` now waits for the durable wake request a draining process stamps when it refuses a wake, and for a live lifecycle publish. See [Drain on deploy](/docs/durable/production#5-drain-on-deploy).
+- **A run finished elsewhere is reported, not run again.** A turn re-reads the run once it holds the lease, and a run another instance finished in between is reported as is. An explicit retry (`engine.resume` of a `failed` run) still runs it.
+- **Lifecycle events owed by a run with an unresolved subscriber set are published live** rather than left for the sweep. See [Settled before the fleet was visible](/docs/durable/authoring/lifecycle-events#settled-before-the-fleet-was-visible).
+- **A query watcher on Lucid's `db:query` events sees fewer durable-store queries on MySQL and SQLite.** The per-step statements go to the driver directly there too, as they already did on Postgres; the Knex client's `query` event still sees all of them. On `better-sqlite3`, each connection keeps up to 256 prepared statements. See [The per-step statements](/docs/durable/stores/lucid#the-per-step-statements).
+- **A sub-second dispatched step without `timeoutMs` sends no pickup heartbeat** on the `bullmq` and `queue` transports: no `lastHeartbeatAt` stamp at pickup and no pickup `step.heartbeat` event. See [Retries](/docs/durable/reliability/retries).
+- **`db` transport:** a worker runs a task whose claim is younger than half of `leaseMs` without re-stamping it first.
+- **`bullmq` transport:** the worker registry read behind each dispatch's capability check is reused for up to 250 ms, so an entry that expires in that window can stay listed that much longer.
+- **A dispatched step is sent right after its run is parked, not before.** Its row and the suspend are one commit. If the process dies between that commit and the send, another instance sends the step one lease later (30 seconds by default). For that, a run waiting on a step shows a `wakeAt` at most one lease away, and wakes once if the step takes longer.
+- **Custom stores:** two optional methods, [`beginTurn` / `settleTurn`](/docs/durable/stores#optional-turn-methods-beginturn--settleturn), are available. A store without them works as before.
+- **New opt-ins:** [`wakeups: 'push'`](/docs/durable/stores/lucid#push-wakeups-postgres-listennotify) (Postgres) and [`trackStepStart: { afterMs }`](/docs/durable/concepts/workflows-and-steps#in-flight-visibility).
 
 ## Upgrade notes: failures fixed in 0.50 and 0.51
 

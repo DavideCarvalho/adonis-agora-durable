@@ -25,12 +25,12 @@ export default class DurableWork extends BaseCommand {
   @flags.number({ description: 'Drain timeout in milliseconds on shutdown', default: 10_000 })
   declare drainTimeout: number;
 
+  // No flag default: unset, the loop picks 5 000, or 30 000 with push wakeups (`wakeups: 'push'`).
   @flags.number({
     description:
-      'Longest wait in milliseconds between ticks while idle (never past a due timer); at or below --interval keeps a fixed tick',
-    default: 5_000,
+      'Longest wait in milliseconds between ticks while idle (never past a due timer; default 5000, 30000 with wakeups: push); at or below --interval keeps a fixed tick',
   })
-  declare maxIdleInterval: number;
+  declare maxIdleInterval?: number;
 
   override async run(): Promise<void> {
     const engine = await this.app.container.make(WorkflowEngine);
@@ -62,7 +62,7 @@ export default class DurableWork extends BaseCommand {
     );
     await runWorkerLoop(engine, {
       intervalMs: this.interval,
-      maxIdleIntervalMs: this.maxIdleInterval,
+      ...(this.maxIdleInterval !== undefined ? { maxIdleIntervalMs: this.maxIdleInterval } : {}),
       drainTimeoutMs: this.drainTimeout,
       stopSignal,
       schedules,

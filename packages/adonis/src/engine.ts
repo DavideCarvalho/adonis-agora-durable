@@ -99,6 +99,8 @@ import type {
   SearchAttributesSchema,
   Settled,
   SettledStepResult,
+  SettleLease,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
@@ -113,8 +115,10 @@ import type {
   StepSettlement,
   TerminalRunStatus,
   Transport,
+  TurnSettle,
   UpdateResult,
   UpdateValidator,
+  WakeBus,
   WorkflowCommand,
   WorkflowCtx,
   WorkflowDecision,
@@ -122,7 +126,7 @@ import type {
   WorkflowRun,
   WorkflowStepEvent,
 } from './interfaces.js';
-import { isNonEmptyRunScope, TERMINAL_RUN_STATUSES } from './interfaces.js';
+import { isNonEmptyRunScope, TERMINAL_RUN_STATUSES, turnStartKey } from './interfaces.js';
 import {
   chainPredecessorsOf,
   coalescedSubscribersOf,
@@ -192,7 +196,7 @@ import {
   sealerProtection,
   storeProtectionOf,
 } from './protection.js';
-import { breakpointToken, type StepHandler, stepId } from './protocol.js';
+import { breakpointToken, PICKUP_BEAT_GRACE_MS, type StepHandler, stepId } from './protocol.js';
 import type { QueueConfig } from './queue.js';
 import { markRemoteEvent } from './remote-event.js';
 import { RemoteWorkflowExecutor } from './remote-workflow-executor.js';
@@ -242,6 +246,7 @@ import {
   type Compensation,
   type CtxHost,
   createWorkflowCtx,
+  HistoryFrontier,
   type StepRecord,
 } from './workflow-ctx.js';
 import type { NormalizedEventTrigger } from './workflow-events.js';
@@ -363,6 +368,19 @@ export interface StalledRunInfo {
  * `key` now, from the key and the run's input.
  */
 export type SingletonLimit = (key: string, input: unknown) => number | Promise<number>;
+
+/**
+ * A dispatched step whose `pending` row waits to be written with its turn's suspend (see
+ * {@link StateStore.foldsTurnWrites}).
+ */
+interface HeldStep {
+  checkpoint: StepCheckpoint;
+  /** Send the task, only once its row is durable: whether the transport took it. Never rejects. */
+  send: () => Promise<boolean>;
+}
+
+/** Most `pending` rows one suspend carries. */
+const HELD_STEPS_MAX = 8;
 
 export interface SingletonConfig {
   /** Derive the serialization key from the workflow input. */
@@ -666,6 +684,47 @@ const PARENT_NOTIFY_BACKOFF_MS = 250;
 
 /** What a lifecycle publish's run lease owner carries: `<instanceId>#lifecycle#<uuid>`. */
 const LIFECYCLE_LEASE_MARK = '#lifecycle#';
+/** Statuses a turn never begins on: finished for good. */
+const FINISHED_STATUSES: readonly RunStatus[] = ['completed', 'cancelled', 'dead'];
+/** {@link FINISHED_STATUSES} plus `failed`, for a turn that is not an explicit retry. */
+const FINISHED_OR_FAILED: readonly RunStatus[] = [...FINISHED_STATUSES, 'failed'];
+
+/**
+ * The token prefix of every `ctx.waitForRun` waiter on `runId` or on the earlier runs of its
+ * continue-as-new chain (every run of a chain shares the first one's id as a prefix).
+ */
+function runWaitChainPrefix(runId: string): string {
+  const first = chainPredecessorsOf(runId)[0];
+  return first !== undefined ? `${RUN_WAIT_TOKEN_PREFIX}${first}` : runWaitPrefix(runId);
+}
+
+/**
+ * When a local step's `running` checkpoint is written (see {@link WorkflowEngineDeps.trackStepStart}):
+ * before the body (`true`), never (`false`), or once the body has run for `afterMs`.
+ */
+export type TrackStepStart = boolean | { afterMs: number };
+
+function normalizeTrackStepStart(value: TrackStepStart | undefined): boolean | { afterMs: number } {
+  if (value === undefined) return true;
+  if (typeof value === 'boolean') return value;
+  const afterMs = Number(value.afterMs);
+  if (!Number.isFinite(afterMs) || afterMs < 0) {
+    throw new TypeError(
+      `trackStepStart.afterMs must be a non-negative number, got ${value.afterMs}`,
+    );
+  }
+  return afterMs === 0 ? true : { afterMs };
+}
+/** Default of {@link WorkflowEngineDeps.timerWakeHorizonMs}: timers due within 5 minutes. */
+export const DEFAULT_TIMER_WAKE_HORIZON_MS = 5 * 60_000;
+/** Bound of `WorkflowEngine.unresolvedSettles` (entries of writes that did not apply never leave). */
+const UNRESOLVED_SETTLES_MAX = 10_000;
+
+function timerWakeHorizonOf(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value)
+    ? Math.max(0, value)
+    : DEFAULT_TIMER_WAKE_HORIZON_MS;
+}
 
 /** How often, at most, and how many times a wake dropped on a held lease looks again (see `recheckAfterLease`). */
 const LEASE_RECHECK_MAX_MS = 2_000;
@@ -678,6 +737,12 @@ const LEASE_RECHECK_SLACK_MS = 100;
  * turn; the calls already in flight are not re-dispatched (their pending checkpoints dedupe them).
  */
 const REMOTE_TURN_REDRIVE_MS = 1_000;
+
+/**
+ * The shortest step silence window under which a single dispatched step still asks for a lazy pickup
+ * beat (see `WorkflowEngine.lazyPickupBeat`): ten times the beat's grace period.
+ */
+const LAZY_PICKUP_MIN_WINDOW_MS = 10 * PICKUP_BEAT_GRACE_MS;
 
 /** Default {@link WorkflowEngineDeps.lostStepRecoveryMs}: 10 minutes of silence. */
 export const DEFAULT_LOST_STEP_RECOVERY_MS = 600_000;
@@ -815,6 +880,24 @@ export interface WorkflowEngineDeps {
    * that can also broadcast may be passed here as well.
    */
   controlPlane?: ControlPlane | undefined;
+  /**
+   * A turn that suspends on a timer due within this many ms (a `ctx.sleep`, a deadline) arms an
+   * in-process wake for it on this instance, so the run resumes when the timer is due instead of on
+   * the next timer poll (through the run queue when the engine has one). A hint: the lease
+   * arbitrates, and the poll still resumes the run (on any instance) if this process goes away. Not
+   * armed under a custom `clock`; `drain()` and the run's terminal write disarm it. `0` turns it off.
+   * Default 5 minutes.
+   */
+  timerWakeHorizonMs?: number | undefined;
+  /**
+   * A push channel for "there is work" between instances (see {@link WakeBus}; Postgres
+   * `LISTEN/NOTIFY` via `LucidStateStore.createWakeBus()`). Opt-in (the provider builds one with
+   * `wakeups: 'push'`). A start this instance will not run itself (a custom `runDispatcher`, e.g. a
+   * web pod that only enqueues) is published on it, and a message received wakes an idle worker loop
+   * at once. Hints only: the pending-run poll still finds every run. Not needed beside a control
+   * plane, whose `enqueued` message does the same. The caller owns and closes it.
+   */
+  wakeBus?: WakeBus | undefined;
   /** Epoch-ms clock; injectable for tests. Defaults to `Date.now`. */
   clock?: (() => number) | undefined;
   /**
@@ -1068,11 +1151,17 @@ export interface WorkflowEngineDeps {
    * Persist a `running` checkpoint when a local step's body begins, so an in-flight step shows up
    * in the dashboard (and a fresh page load / REST query) the moment it starts — not only once it
    * completes. The `step.started` lifecycle event is emitted either way (the live SSE view always
-   * sees the start); this flag only controls the extra checkpoint write. Default `true`. Set
-   * `false` on hot paths with many short local steps to halve their checkpoint writes — you keep
-   * the live event but lose reload-survivable in-flight visibility.
+   * sees the start); this flag only controls the extra checkpoint write.
+   *
+   * - `true` (default): write it before the body starts, on every step.
+   * - `{ afterMs }`: write it only once the body has been running for `afterMs` (as an
+   *   insert-if-absent, so it never overwrites the settled row). A step that finishes sooner writes
+   *   one checkpoint (`completed`), not two; a slow one still shows as `running` after `afterMs`.
+   *   `afterMs: 0` is the same as `true`.
+   * - `false`: never write it — you keep the live event but lose reload-survivable in-flight
+   *   visibility.
    */
-  trackStepStart?: boolean | undefined;
+  trackStepStart?: TrackStepStart | undefined;
   /**
    * Where a freshly-`start`ed run executes (see {@link RunDispatcher}). Defaults to in-process: the
    * run executes on this instance asynchronously (a microtask), so `start` returns without blocking.
@@ -1166,6 +1255,21 @@ interface RunGate {
 }
 
 /**
+ * A turn's ask that its suspend let go of the lease in the same write (see
+ * `StateStore.settleTurn`): the positions it waits on, and what the write did, when it
+ * did it.
+ */
+interface SuspendReleaseAsk {
+  waitSeqs: number[];
+  done?: TurnSettle;
+}
+
+/** A turn's ask that its terminal write let go of the lease too; `released` once it did. */
+interface TerminalReleaseAsk {
+  released?: boolean;
+}
+
+/**
  * The orchestrator. Owns workflow state and replays runs deterministically: each step's
  * result is checkpointed, so on resume a completed step returns its saved output instead of
  * re-executing. Remote steps are dispatched over the Transport; their results checkpoint the
@@ -1207,6 +1311,22 @@ export class WorkflowEngine {
   private sticky: StickyCache;
   /** Pending runs claimed by {@link runPending} for the turn about to run them, as read by the claim. */
   private readonly claimedRuns = new Map<string, WorkflowRun>();
+  /**
+   * Steps sent after their run parked (see {@link holdStep}) whose row still says the send may not have
+   * happened: by `runId:seq`, that row's deadline and when it was sent (real time).
+   */
+  private readonly unconfirmedSends = new Map<
+    string,
+    { runId: string; seq: number; deadline: number; at: number }
+  >();
+  private confirmTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The steps each turn in flight holds back for its suspend, and the ones being written ahead of it. */
+  private readonly heldSteps = new Map<
+    string,
+    { held: HeldStep[]; writing: Set<Promise<void>>; error?: { cause: unknown } }
+  >();
+  /** Runs whose turn here has not written its outcome yet: it can carry a step's row. */
+  private readonly carryingTurns = new Set<string>();
   /** The continuation each turn executing here runs in, by run id, while the turn runs. */
   private readonly turnContinuations = new Map<string, StickyContinuation>();
   /** Whether a transport routes this instance's step results back to it (see `routeReplies`). */
@@ -1250,7 +1370,15 @@ export class WorkflowEngine {
   readonly #notifiedStalled = new Map<string, number>();
   #lastStalledSweepAt = Number.NEGATIVE_INFINITY;
   /** Persist a `running` checkpoint at the start of a local step body (see {@link WorkflowEngineDeps.trackStepStart}). */
-  private trackStepStart: boolean;
+  private trackStepStart: boolean | { afterMs: number };
+  /** Deferred `running` markers of local steps in flight, by run then seq (see {@link startStep}). */
+  private readonly runningMarkers = new Map<
+    string,
+    Map<
+      number,
+      { timer: ReturnType<typeof setTimeout> | undefined; write: Promise<unknown> | undefined }
+    >
+  >();
   /** Where a freshly-started run executes — in-process by default (see {@link RunDispatcher}). */
   private runDispatcher: RunDispatcher;
   /**
@@ -1342,6 +1470,20 @@ export class WorkflowEngine {
    * own release as a takeover: a late `false` renew would otherwise fence whoever applies the decision.
    */
   private readonly executionLeases = new Map<string, { handedOff: boolean }>();
+  /** In-process wakes armed for runs suspended on a timer (see {@link armTimerWake}). */
+  private readonly timerWakes = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The history (and frontier) a turn's {@link StateStore.beginTurn} read with its lease. */
+  private readonly turnHistory = new Map<string, { history: StepCheckpoint[]; frontier: number }>();
+  /** Runs a turn's {@link StateStore.beginTurn} flipped from `pending` to `running`. */
+  private readonly turnStarted = new Set<string>();
+  /** {@link startableWorkflows}, cached until the next registration. */
+  private startKeys: string[] | undefined;
+  private timerWakeHorizonMs: number;
+  private readonly customClock: boolean;
+  private wakeBus: WakeBus | undefined;
+  private unsubscribeWakeBus: (() => void) | undefined;
+  /** {@link startConsumers} was called: this process is a worker, across config reloads too. */
+  private consumersStarted = false;
   /** Runs a caller just locked to execute now, so their turn has nothing to prove and no await to add. */
   private readonly lockedForTurn = new Set<string>();
   /** Runs this instance holds for a moment and will release, not to execute (see {@link handOffDue}). */
@@ -1671,13 +1813,16 @@ export class WorkflowEngine {
       { namespace: this.namespace, clock: this.clock },
     );
     this.stalledAfterMs = Math.max(60_000, deps.stalledAfterMs ?? 900_000);
-    this.trackStepStart = deps.trackStepStart ?? true;
+    this.trackStepStart = normalizeTrackStepStart(deps.trackStepStart);
     // Default: execute the run on this instance, asynchronously, so `start` never blocks on the body.
     // A failed pickup is reported, never thrown (the run stays `pending`, or leased until its lease
     // lapses, for a `runPending` poll or recovery to retry); run failures themselves are handled
     // inside `execute` and surfaced as the run's `failed` state. What reaches here is the store or
     // the registry refusing the pickup — a lost connection, a missing table, an unregistered version.
     this.usesInProcessDispatch = deps.runDispatcher === undefined;
+    this.timerWakeHorizonMs = timerWakeHorizonOf(deps.timerWakeHorizonMs);
+    this.customClock = deps.clock !== undefined;
+    this.bindWakeBus(deps.wakeBus);
     //
     // Tracked from the moment of dispatch (see {@link trackEffect}): the pickup leases and reads the
     // run before its execution enters `inflight`, so a bare `queueMicrotask` let `drain()` find both
@@ -1741,6 +1886,17 @@ export class WorkflowEngine {
     // transport defers its consumers (an ace command) still dispatches through the queue and leaves
     // the runs to the instances that consume it.
     this.consumeRuns();
+  }
+
+  /**
+   * Listen to `bus`, and no longer to the one before it. A hint from another instance (or a reconnect,
+   * after which hints may have been lost) makes an idle worker loop look for work now.
+   */
+  private bindWakeBus(bus: WakeBus | undefined): void {
+    if (bus === this.wakeBus) return;
+    this.unsubscribeWakeBus?.();
+    this.wakeBus = bus;
+    this.unsubscribeWakeBus = bus?.subscribe(() => this.wakeIdle('work'));
   }
 
   /** @internal Provider callback used by {@link reload}. */
@@ -1859,6 +2015,8 @@ export class WorkflowEngine {
         ? nextPrimaryTransport
         : undefined;
 
+    const nextTrackStepStart = normalizeTrackStepStart(deps.trackStepStart);
+
     // Everything fallible is done. Swap the generation in place.
     this.store = nextStore;
     this.schedules.rebindStore(nextStore);
@@ -1894,7 +2052,14 @@ export class WorkflowEngine {
       deps.deadLetterWorkflow !== undefined ? workflowName(deps.deadLetterWorkflow) : undefined;
     this.persistedSchedulesEnabled = deps.persistedSchedules ?? false;
     this.stalledAfterMs = Math.max(60_000, deps.stalledAfterMs ?? 900_000);
-    this.trackStepStart = deps.trackStepStart ?? true;
+    this.trackStepStart = nextTrackStepStart;
+    this.timerWakeHorizonMs = timerWakeHorizonOf(deps.timerWakeHorizonMs);
+    // Turned off: the poll has the timers armed so far too.
+    if (this.timerWakeHorizonMs === 0) {
+      for (const timer of this.timerWakes.values()) clearTimeout(timer);
+      this.timerWakes.clear();
+    }
+    this.bindWakeBus(deps.wakeBus);
     this.blockedPollMs = nextBlockedPollMs;
     this.usesInProcessDispatch = nextUsesInProcessDispatch;
     this.runDispatcher = nextDispatcher;
@@ -1903,6 +2068,8 @@ export class WorkflowEngine {
     const stopOld = this.stopRunConsumer;
     this.stopRunConsumer = undefined;
     if (stopOld) this.trackEffect(Promise.resolve(stopOld()).catch(() => undefined));
+    // The new generation of a console process is built holding its consumers back, as at boot.
+    if (this.consumersStarted) this.startConsumers();
     this.consumeRuns();
   }
 
@@ -2077,10 +2244,40 @@ export class WorkflowEngine {
     }
     await this.localRuns.submit(runId, async () => {
       try {
+        // Take the lease and read the run in one round trip when the store can (and no turn of the
+        // run is in flight or leased here): one statement instead of a read, a lock and a re-read.
+        const leasing = this.leaseAndRead(runId, undefined);
+        if (leasing) {
+          const nowMs = this.clock();
+          const locked = await leasing;
+          if (locked) {
+            await this.resumeLocked(locked, nowMs, handBack);
+            return;
+          }
+        }
         const current = await this.store.getRun(runId);
         if (!current || isTerminalRun(current.status)) return;
         if (this.draining) {
           await handBack(current);
+          return;
+        }
+        if (leasing) {
+          // Held by a lifecycle publish of the run's previous ending (a retry landing right after
+          // its settle): wait for it to let go, as a turn does, then run from a read under the lease.
+          if (current.lockedBy?.includes(LIFECYCLE_LEASE_MARK)) {
+            const nowMs = this.clock();
+            if (await this.lockRunPastLifecyclePublish(runId, nowMs)) {
+              const leased = await this.store.getRun(runId);
+              if (leased) {
+                await this.resumeLocked(leased, nowMs, handBack);
+                return;
+              }
+              await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
+              return;
+            }
+          }
+          // The lease is held elsewhere: a wake (not a start) may postdate the holder's snapshot.
+          if (current.status !== 'pending') this.trackEffect(this.requestWake(runId, undefined));
           return;
         }
         await this.leaseAndResume(runId, current.status !== 'pending');
@@ -2088,6 +2285,45 @@ export class WorkflowEngine {
         console.error(`[adonis-durable] could not run dispatched run ${runId}:`, error);
       }
     });
+  }
+
+  /**
+   * {@link leaseAndResume} for a run this instance just leased and read in the same statement: the
+   * turn re-enters that lease and starts from that read (see `claimedRuns`). A finished run, or one
+   * taken while this instance drains, gives the lease back instead; so does a turn that never starts.
+   */
+  private async resumeLocked(
+    run: WorkflowRun,
+    nowMs: number,
+    handBack: (run: WorkflowRun) => Promise<void>,
+  ): Promise<void> {
+    if (isTerminalRun(run.status) || this.draining) {
+      this.turnHistory.delete(run.id);
+      this.turnStarted.delete(run.id);
+      await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+      if (!isTerminalRun(run.status)) await handBack(run);
+      return;
+    }
+    this.lockedForTurn.add(run.id);
+    this.claimedRuns.set(run.id, run);
+    try {
+      await this.resumeImplicit(run.id);
+    } catch (err) {
+      if (err instanceof NamespaceMismatch) return;
+      if (err instanceof WorkflowNotRegistered) {
+        const settled = await this.settleUnregistered(run, nowMs);
+        if (settled !== undefined) return;
+      }
+      throw err;
+    } finally {
+      if (this.claimedRuns.get(run.id) === run) this.claimedRuns.delete(run.id);
+      this.turnHistory.delete(run.id);
+      this.turnStarted.delete(run.id);
+      // Still marked: the turn never started, so the lease taken above goes back.
+      if (this.lockedForTurn.delete(run.id)) {
+        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -2336,9 +2572,16 @@ export class WorkflowEngine {
    * `enqueued` nudge wakes the loop), and the store must say when its next timer is due
    * ({@link StateStore.nextDueTimerAt}, plus `listSchedules` with persisted schedules).
    */
+  /** Whether a {@link WakeBus} carries "there is work" to this instance (push wakeups opted in). */
+  get pushWakeups(): boolean {
+    return this.wakeBus !== undefined && this.wakeBus.listening !== false;
+  }
+
   get idleBackoffSupported(): boolean {
     return (
-      (this.runQueue !== undefined || this.controlPlane !== undefined) &&
+      (this.runQueue !== undefined ||
+        this.controlPlane !== undefined ||
+        (this.wakeBus !== undefined && this.wakeBus.listening !== false)) &&
       typeof this.store.nextDueTimerAt === 'function' &&
       (!this.persistedSchedulesEnabled || typeof this.store.listSchedules === 'function')
     );
@@ -2455,6 +2698,7 @@ export class WorkflowEngine {
       requires: opts?.requires,
     };
     this.workflows.set(versionKey(name, version), registered);
+    this.startKeys = undefined;
     const current = this.latest.get(name);
     if (!current || isNewerVersion(version, current.version)) this.latest.set(name, registered);
     for (const entry of opts?.onEvent ?? []) {
@@ -2517,6 +2761,7 @@ export class WorkflowEngine {
     opts.executor.subscribeDecisions?.(this.decisionHandler);
     if (opts.executor.decisionTimeoutMs) this.anyDecisionTimeout = true;
     this.workflows.set(versionKey(name, version), registered);
+    this.startKeys = undefined;
     const current = this.latest.get(name);
     if (!current || isNewerVersion(version, current.version)) this.latest.set(name, registered);
   }
@@ -2599,6 +2844,16 @@ export class WorkflowEngine {
    */
   private get stepSilenceWindowMs(): number | undefined {
     return this.remoteRedispatchMs ?? this.lostStepRecoveryMs;
+  }
+
+  /**
+   * Whether a durably-suspended step is dispatched with {@link RemoteTask.lazyPickupBeat}: when no
+   * silence window judges it, or one long enough that a pickup beat sent after the grace period
+   * cannot make the difference ({@link LAZY_PICKUP_MIN_WINDOW_MS}).
+   */
+  private get lazyPickupBeat(): boolean {
+    const window = this.stepSilenceWindowMs;
+    return window === undefined || window >= LAZY_PICKUP_MIN_WINDOW_MS;
   }
 
   /** The {@link RemoteTask.livenessBeatMs} a durably-suspended step is dispatched with, if any. */
@@ -2773,6 +3028,9 @@ export class WorkflowEngine {
     // …and the control-plane subscription a console/REPL process held back (cancels, lifecycle
     // events from other instances): this process is a worker now.
     this.controlPlane?.startSubscriptions?.();
+    // …and the push-wakeup listener, which such a process does not open either.
+    this.wakeBus?.startListening?.();
+    this.consumersStarted = true;
   }
 
   /**
@@ -3217,6 +3475,11 @@ export class WorkflowEngine {
     );
     const unresolved = !this.announcedSubscriptionsSnapshot?.ok;
     if (subscribers.length === 0 && !unresolved) return patch;
+    // Its live publish must resolve it, whatever the fleet read says by then (see publishLifecycle).
+    if (unresolved) {
+      if (this.unresolvedSettles.size >= UNRESOLVED_SETTLES_MAX) this.unresolvedSettles.clear();
+      this.unresolvedSettles.add(run.id);
+    }
     const tags = patch.tags ?? run.tags ?? [];
     let traceparent: string | undefined;
     try {
@@ -3579,21 +3842,26 @@ export class WorkflowEngine {
     const name = lifecycleEventName(event.workflow, kind);
     const snapshot = this.announcedSubscriptionsSnapshot;
     // Without a successful read of the fleet the terminal write left the owed set unresolved, and
-    // this publish resolves it.
+    // this publish resolves it — even when a read completed since and finds nobody subscribed.
+    const unresolvedWrite = this.unresolvedSettles.delete(event.runId);
     if (
+      !unresolvedWrite &&
       snapshot?.ok &&
       this.localSubscribers(name).length === 0 &&
       !snapshot.byEvent.get(name)?.size
     ) {
       return;
     }
-    // The turn that settled the run still holds its lease: publish once it let go.
+    // The turn that settled the run still holds its lease: publish once it let go. Tracked, so
+    // `drain()` waits for the publish's writes too.
     const turns = [...this.inflight].filter(([, runId]) => runId === event.runId).map(([p]) => p);
-    void (async () => {
-      await Promise.allSettled(turns);
-      const run = await this.store.getRun(event.runId);
-      if (run) await this.publishSettled(run);
-    })().catch(() => undefined);
+    this.trackEffect(
+      (async () => {
+        await Promise.allSettled(turns);
+        const run = await this.store.getRun(event.runId);
+        if (run) await this.publishSettled(run);
+      })().catch(() => undefined),
+    );
   }
 
   /**
@@ -3611,7 +3879,17 @@ export class WorkflowEngine {
     let delayMs = 10;
     for (;;) {
       const held = await this.store.getRun(runId);
-      if (!held?.lockedBy?.includes(LIFECYCLE_LEASE_MARK) || Date.now() >= giveUpAt) return false;
+      if (!held || Date.now() >= giveUpAt) return false;
+      // Let go of between the refused take and this read (a lifecycle publish is short): take it now.
+      const free = held.lockedBy === undefined || (held.lockedUntil ?? 0) <= this.clock();
+      if (free) {
+        const now = this.clock();
+        if (await this.store.tryLockRun(runId, this.instanceId, now + this.leaseMs, now)) {
+          return true;
+        }
+        continue;
+      }
+      if (!held.lockedBy?.includes(LIFECYCLE_LEASE_MARK)) return false;
       await new Promise((r) => setTimeout(r, delayMs));
       delayMs = Math.min(delayMs * 2, 250);
       const now = this.clock();
@@ -4202,14 +4480,14 @@ export class WorkflowEngine {
    */
   private notifyRunWaiters(runId: string, workflow: string | undefined): void {
     if (workflow?.startsWith('__')) return;
+    // The terminal write found no waiter on the chain: nothing to list ({@link sweepRunWaits} still
+    // covers a waiter that registers after it).
+    if (this.turnWaiters.get(runId)?.prefix === false) return;
     void (async () => {
       const predecessors = chainPredecessorsOf(runId);
       const targets = new Set([runId, ...predecessors]);
       // Every run of a chain shares the first one's id as a prefix.
-      const prefix =
-        predecessors[0] !== undefined
-          ? `${RUN_WAIT_TOKEN_PREFIX}${predecessors[0]}`
-          : runWaitPrefix(runId);
+      const prefix = runWaitChainPrefix(runId);
       const waiters = (await this.store.listSignalWaiters(prefix)).filter((w) =>
         targets.has(runWaitTargetOf(w) ?? ''),
       );
@@ -4500,6 +4778,9 @@ export class WorkflowEngine {
             runTarget(run.namespace),
           )
           .catch(() => undefined);
+      } else if (this.wakeBus && !this.runQueue && !this.usesInProcessDispatch) {
+        // A start this instance does not run itself: tell the instances that do.
+        this.trackEffect(this.wakeBus.publish(runId).catch(() => undefined));
       }
     }
     return { runId, status: run.status };
@@ -5419,29 +5700,96 @@ export class WorkflowEngine {
       this.claimedRuns.delete(runId);
       return this.resumeLoadedRun(claimed, runId, allowFailed);
     }
-    // Take the lease and read the run in one round trip when the store can: `execute` then finds
-    // the lease held for this turn. Not when a caller already holds it for this turn (a leased
-    // sweep) or a turn of the run is in flight here; a failed take reads the run as before.
-    const lockAndGet =
-      this.lockedForTurn.has(runId) || this.executionLeases.has(runId)
-        ? undefined
-        : this.store.tryLockRunAndGet;
-    let run: WorkflowRun | null = null;
-    if (lockAndGet) {
-      const nowMs = this.clock();
-      run = await lockAndGet.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs);
-    }
+    // Take the lease and read the run in one round trip when the store can (with `beginTurn`, also
+    // start a `pending` run and read its history): `execute` then finds the lease held for this turn.
+    // Not when a caller already holds it for this turn (a leased sweep) or a turn of the run is in
+    // flight here; a failed take reads the run as before.
+    const leasing = this.leaseAndRead(runId, allowFailed ? FINISHED_STATUSES : FINISHED_OR_FAILED);
+    const run = leasing ? await leasing : null;
     if (!run) return this.resumeLoadedRun(await this.store.getRun(runId), runId, allowFailed);
     this.lockedForTurn.add(runId);
     try {
       return await this.resumeLoadedRun(run, runId, allowFailed);
     } finally {
+      this.turnHistory.delete(runId);
+      this.turnStarted.delete(runId);
       // Still marked: the turn never started (a finished run, another namespace, a registration
       // that failed), so the lease taken above goes back.
       if (this.lockedForTurn.delete(runId)) {
         await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * Take the lease of `runId` and read the run in one round trip, when the store can and no turn of
+   * the run is in flight or leased here: {@link StateStore.beginTurn} (see {@link beginTurnFor}), or
+   * else {@link StateStore.tryLockRunAndGet}. `undefined` when neither applies (the caller takes the
+   * lease its own way); the promise resolves `null` when the lease was not taken.
+   */
+  private leaseAndRead(
+    runId: string,
+    skipStatuses: readonly RunStatus[] | undefined,
+  ): Promise<WorkflowRun | null> | undefined {
+    if (this.lockedForTurn.has(runId) || this.executionLeases.has(runId)) return undefined;
+    if (this.store.beginTurn) return this.beginTurnFor(runId, skipStatuses);
+    const lockAndGet = this.store.tryLockRunAndGet;
+    if (!lockAndGet) return undefined;
+    const nowMs = this.clock();
+    return lockAndGet.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs);
+  }
+
+  /**
+   * {@link StateStore.beginTurn} for this instance: the lease, the start of a `pending` run of a
+   * workflow it runs in-process (see {@link startableWorkflows}), and the history unless a warm
+   * sticky continuation of the run is parked here. Keeps what the turn needs for
+   * {@link runExecution}. Resolves the leased run, or `null` when the turn could not begin.
+   */
+  private async beginTurnFor(
+    runId: string,
+    skipStatuses: readonly RunStatus[] | undefined,
+  ): Promise<WorkflowRun | null> {
+    const begin = this.store.beginTurn as NonNullable<StateStore['beginTurn']>;
+    const nowMs = this.clock();
+    // A run with a sticky continuation here already ran a turn: it is not `pending`, so the turn
+    // asks for neither a start nor its history (on SQLite that keeps it one statement).
+    const fresh = this.sticky.peek(runId) === undefined;
+    const start = fresh ? this.startableWorkflows() : [];
+    const turn = await begin.call(this.store, runId, this.instanceId, nowMs + this.leaseMs, nowMs, {
+      ...(start.length ? { startWorkflows: start } : {}),
+      history: fresh,
+      ...(skipStatuses !== undefined ? { skipStatuses } : {}),
+    });
+    if (!turn) return null;
+    if (turn.history) {
+      this.turnHistory.set(runId, {
+        history: turn.history,
+        frontier: turn.frontier ?? Number.MAX_SAFE_INTEGER,
+      });
+    }
+    if (turn.started) this.turnStarted.add(runId);
+    return turn.run;
+  }
+
+  /**
+   * The workflows whose `pending` runs {@link StateStore.beginTurn} may start for this instance: the
+   * in-process ones (`remote` workflows run elsewhere, a convention route resolves later) without a
+   * singleton gate (whose start also tags the run, see `markStarted`). None for an engine with a
+   * namespace: a run of another namespace is leased (and let go of by the namespace guard) as before,
+   * and must not be started on the way. Encoded with {@link turnStartKey}.
+   */
+  private startableWorkflows(): string[] {
+    if (this.startKeys === undefined) {
+      const keys: string[] = [];
+      if (this.namespace === undefined) {
+        for (const def of this.workflows.values()) {
+          if (def.remote || def.singleton || def.convention) continue;
+          keys.push(turnStartKey(def.name, def.version));
+        }
+      }
+      this.startKeys = keys;
+    }
+    return this.startKeys;
   }
 
   private async resumeLoadedRun(
@@ -5487,7 +5835,7 @@ export class WorkflowEngine {
     if (!registered) throw new WorkflowNotRegistered(run.workflow, run.workflowVersion);
     return this.track(
       runId,
-      this.inRunTenant(run, () => this.execute(run, registered.fn)),
+      this.inRunTenant(run, () => this.execute(run, registered.fn, allowFailed)),
     );
   }
 
@@ -5513,6 +5861,24 @@ export class WorkflowEngine {
             return;
           }
         }
+      })(),
+    );
+  }
+
+  /**
+   * {@link recheckWaitSeqs} with the settled seqs already read (by the suspend's own write, see
+   * `settleTurn`): the first of `seqs` that is settled re-drives the run, unless this
+   * instance settled it (its resume queued behind the turn). Deferred and tracked the same way.
+   */
+  private redriveSettledWait(runId: string, seqs: number[], settledSeqs: number[]): void {
+    const settled = new Set(settledSeqs);
+    const seq = seqs.find((s) => settled.has(s));
+    if (seq === undefined) return;
+    this.trackEffect(
+      (async () => {
+        await new Promise((r) => setTimeout(r, 0));
+        if (this.settledHere.has(`${runId}:${seq}`)) return;
+        await this.resumeImplicit(runId).catch(() => undefined);
       })(),
     );
   }
@@ -5660,8 +6026,14 @@ export class WorkflowEngine {
     this.childStarts.clear();
     for (const timer of this.leaseRetries.values()) clearTimeout(timer);
     this.leaseRetries.clear();
+    for (const timer of this.timerWakes.values()) clearTimeout(timer);
+    this.timerWakes.clear();
     // Runs buffered for the run queue go out now rather than on the next macrotask.
     this.flushRuns();
+    // What this instance sent and is still out, so nobody has to wonder once it is gone.
+    clearTimeout(this.confirmTimer);
+    this.confirmTimer = undefined;
+    if (this.unconfirmedSends.size > 0) this.trackEffect(this.confirmSends(0));
     if (this.inflight.size === 0 && this.postSettle.size === 0) return;
     // The deadline is `start + timeoutMs - spent`, re-read whenever `beginDrain(spentMs)` reports more
     // wait — so a shutdown that already waited for an in-flight tick only drains for the remainder.
@@ -6349,12 +6721,25 @@ export class WorkflowEngine {
    */
   private async leaseAndResume(runId: string, recheck = false): Promise<RunResult | null> {
     const nowMs = this.clock();
-    const acquired = await this.store.tryLockRun(
-      runId,
-      this.instanceId,
-      nowMs + this.leaseMs,
-      nowMs,
-    );
+    // Lease and read the run in one round trip when the store can (and no turn of it is in flight
+    // or leased here): the turn then starts from that read (see `claimedRuns`) instead of reading
+    // the run again.
+    const leasing = this.leaseAndRead(runId, undefined);
+    let loaded: WorkflowRun | null = null;
+    let acquired: boolean;
+    if (leasing) {
+      loaded = await leasing;
+      acquired = loaded !== null;
+    } else {
+      acquired = await this.store.tryLockRun(runId, this.instanceId, nowMs + this.leaseMs, nowMs);
+    }
+    // Held by a lifecycle publish of the settled run (a retry landing right after its settle): wait
+    // for that publish to let go, as a turn does (see lockRunPastLifecyclePublish), then read the run.
+    if (!acquired && (await this.lockRunPastLifecyclePublish(runId, this.clock()))) {
+      loaded = await this.store.getRun(runId);
+      acquired = loaded !== null;
+      if (!loaded) await this.store.releaseRunLock(runId, this.instanceId).catch(() => undefined);
+    }
     if (!acquired) {
       // A wake (not a start) that lost the lease race may postdate the holder's snapshot.
       if (recheck) this.trackEffect(this.requestWake(runId, undefined));
@@ -6363,8 +6748,15 @@ export class WorkflowEngine {
     // resume() checks the namespace and throws NamespaceMismatch when it doesn't match (releasing the
     // lease) — a foreign run leased here is simply skipped rather than run.
     this.lockedForTurn.add(runId);
+    const claimed = loaded;
+    if (claimed) this.claimedRuns.set(runId, claimed);
     return this.resumeImplicit(runId)
-      .finally(() => this.lockedForTurn.delete(runId))
+      .finally(() => {
+        this.lockedForTurn.delete(runId);
+        if (claimed && this.claimedRuns.get(runId) === claimed) this.claimedRuns.delete(runId);
+        this.turnHistory.delete(runId);
+        this.turnStarted.delete(runId);
+      })
       .catch(async (err) => {
         if (err instanceof NamespaceMismatch) return null;
         if (err instanceof WorkflowNotRegistered) {
@@ -7134,7 +7526,10 @@ export class WorkflowEngine {
     completion: Completion<unknown>,
     childId?: string,
   ): Promise<void> {
-    let waiter: SignalWaiter | null | undefined;
+    // The terminal write found no waiter on the token: nothing to take (a waiter registered since is
+    // taken by `signal` below, which looks again before it buffers).
+    let waiter: SignalWaiter | null | undefined =
+      childId !== undefined && this.turnWaiters.get(childId)?.token === false ? null : undefined;
     for (let attempt = 1; ; attempt += 1) {
       try {
         if (waiter === undefined) waiter = await this.store.takeSignalWaiter(token);
@@ -7574,8 +7969,9 @@ export class WorkflowEngine {
    * fires regardless — the live SSE view sees the start even with persistence off.
    */
   private async startStep(step: StepRecord): Promise<void> {
-    if (this.trackStepStart) {
-      await this.store.saveCheckpoint(
+    const mode = this.trackStepStart;
+    if (mode !== false) {
+      const marker = (): StepCheckpoint =>
         stepCheckpoint({
           runId: step.runId,
           seq: step.seq,
@@ -7589,8 +7985,34 @@ export class WorkflowEngine {
           enqueuedAt: step.enqueuedAt,
           startedAt: step.startedAt,
           finishedAt: step.startedAt, // placeholder until the body settles
-        }),
-      );
+        });
+      if (mode === true) {
+        await this.store.saveCheckpoint(marker());
+      } else {
+        // Deferred: written only when the body is still running after `afterMs`, as an
+        // insert-if-absent, so a marker whose timer fires late never overwrites the settled row; the
+        // settle waits for an in-flight marker write first.
+        const entry: {
+          timer: ReturnType<typeof setTimeout> | undefined;
+          write: Promise<unknown> | undefined;
+        } = { timer: undefined, write: undefined };
+        entry.timer = setTimeout(() => {
+          entry.timer = undefined;
+          const cp = marker();
+          entry.write = (
+            this.store.insertCheckpointIfAbsent
+              ? this.store.insertCheckpointIfAbsent(cp)
+              : this.store.saveCheckpoint(cp)
+          ).catch(() => undefined);
+        }, mode.afterMs);
+        (entry.timer as { unref?: () => void }).unref?.();
+        let markers = this.runningMarkers.get(step.runId);
+        if (!markers) {
+          markers = new Map();
+          this.runningMarkers.set(step.runId, markers);
+        }
+        markers.set(step.seq, entry);
+      }
     }
     this.emit({
       type: 'step.started',
@@ -7601,8 +8023,28 @@ export class WorkflowEngine {
     });
   }
 
+  /** Cancel a local step's deferred `running` marker, or wait for its write if it already began. */
+  private async settleRunningMarker(runId: string, seq: number): Promise<void> {
+    const markers = this.runningMarkers.get(runId);
+    const entry = markers?.get(seq);
+    if (!markers || !entry) return;
+    markers.delete(seq);
+    if (markers.size === 0) this.runningMarkers.delete(runId);
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (entry.write) await entry.write;
+  }
+
+  /** Cancel the deferred markers still scheduled for `runId`: its turn ended without settling them. */
+  private dropRunningMarkers(runId: string): void {
+    const markers = this.runningMarkers.get(runId);
+    if (!markers) return;
+    this.runningMarkers.delete(runId);
+    for (const entry of markers.values()) if (entry.timer !== undefined) clearTimeout(entry.timer);
+  }
+
   /** Checkpoint a finished step and announce it — the two things that must always happen together. */
   private async completeStep(step: StepRecord & { output: unknown }): Promise<void> {
+    await this.settleRunningMarker(step.runId, step.seq);
     await this.store.saveCheckpoint(
       stepCheckpoint({
         runId: step.runId,
@@ -7634,6 +8076,7 @@ export class WorkflowEngine {
 
   /** Checkpoint a step that failed terminally, so the failure point is visible (not just the run). */
   private async failStep(step: StepRecord & { error: StepError }): Promise<void> {
+    await this.settleRunningMarker(step.runId, step.seq);
     await this.store.saveCheckpoint(
       stepCheckpoint({
         runId: step.runId,
@@ -7855,7 +8298,7 @@ export class WorkflowEngine {
     return engineInternal.run(false, () => tenancy.run(tenant, fn));
   }
 
-  private async execute(run: WorkflowRun, fn: WorkflowFn): Promise<RunResult> {
+  private async execute(run: WorkflowRun, fn: WorkflowFn, allowFailed = false): Promise<RunResult> {
     const registered = this.workflows.get(versionKey(run.workflow, run.workflowVersion));
     // Hold the lease for the WHOLE execution — whatever path got us here (leased sweep, a signal, a
     // remote result, a dashboard action). The leased sweeps already own it; the event-driven paths
@@ -7874,14 +8317,49 @@ export class WorkflowEngine {
       run.lockedBy === this.instanceId &&
       (run.lockedUntil ?? 0) > lockNow &&
       (lockedForTurn || (await this.proveOwnLease(run.id, lockNow)));
-    if (!reentered) {
+    // With `beginTurn`, the lease and the read under it (and the history) are one round trip.
+    const fresh =
+      !reentered && this.store.beginTurn
+        ? await this.beginTurnFor(run.id, FINISHED_STATUSES)
+        : null;
+    if (fresh) {
+      if (fresh.status === 'failed' && run.status !== 'failed' && !allowFailed) {
+        // Failed by another turn since `run` was read: only an explicit retry runs a failed run.
+        this.turnHistory.delete(run.id);
+        this.turnStarted.delete(run.id);
+        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+        return { runId: run.id, status: fresh.status, output: fresh.output, error: fresh.error };
+      }
+      Object.assign(run, fresh);
+    } else if (!reentered) {
       if (!(await this.lockRunPastLifecyclePublish(run.id, lockNow))) {
-        const stamping = this.draining ? undefined : this.stampWakeRequest(run.id, reason);
+        // Stamped even while draining: the durable request is what keeps a refused wake alive when
+        // this instance goes away right after refusing it (drain waits for the write).
+        const stamping = this.stampWakeRequest(run.id, reason);
         this.trackEffect(this.requestWake(run.id, run.lockedUntil, reason, stamping));
         const refused: RunResult = { runId: run.id, status: run.status };
-        leaseRefused.set(refused, stamping ?? Promise.resolve('failed'));
+        leaseRefused.set(refused, stamping);
         return refused;
       }
+      // `run` was read before this lease: the turn runs on the row as it reads once leased, never on
+      // that earlier read. A run another instance's turn finished in between is reported, not run
+      // again (a failed one is run when this is an explicit retry).
+      const current = await this.store.getRun(run.id);
+      if (
+        !current ||
+        (isTerminalRun(current.status) &&
+          current.status !== run.status &&
+          !(current.status === 'failed' && allowFailed))
+      ) {
+        await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
+        return {
+          runId: run.id,
+          status: current?.status ?? 'cancelled',
+          output: current?.output,
+          error: current?.error,
+        };
+      }
+      Object.assign(run, current);
     }
     // This turn reads the run's checkpoints after this point, so it sees whatever the wakes that
     // asked for it wrote: their request is served. Cleared before the reasons are read, so a request
@@ -7890,6 +8368,9 @@ export class WorkflowEngine {
     this.turnServedWakes.set(run.id, served);
     this.turnSettledFans.set(run.id, new Map());
     if (run.wakeRequestedAt !== undefined) {
+      // The history `beginTurn` read predates this clear: the turn reads it again after it, so a
+      // wake whose stamp the clear erases is in what the turn reads.
+      this.turnHistory.delete(run.id);
       await this.store.updateRun(run.id, { wakeRequestedAt: undefined });
       for (const kept of await this.store
         .listBufferedEvents(wakeRequestName(run.id), WAKE_REQUEST_SCAN)
@@ -7943,7 +8424,13 @@ export class WorkflowEngine {
         this.trackEffect(this.singletons.wakeNext(run));
       }
       // A finished run takes no more turns: the reasons kept for one are spent.
-      if (isTerminalRun(result.status)) this.trackEffect(this.dropWakeReasons(run.id));
+      // None were kept when its terminal write found no wake ever requested and this turn served none.
+      if (
+        isTerminalRun(result.status) &&
+        (this.turnWoken.get(run.id) !== false || served.size > 0)
+      ) {
+        this.trackEffect(this.dropWakeReasons(run.id));
+      }
       return result;
     } finally {
       clearInterval(renew);
@@ -7951,6 +8438,8 @@ export class WorkflowEngine {
       if (this.executionLeases.get(run.id) === lease) this.executionLeases.delete(run.id);
       if (this.turnServedWakes.get(run.id) === served) this.turnServedWakes.delete(run.id);
       this.turnSettledFans.delete(run.id);
+      this.turnWoken.delete(run.id);
+      this.turnWaiters.delete(run.id);
     }
   }
 
@@ -8150,7 +8639,12 @@ export class WorkflowEngine {
    * never drift from its event or `notifyParent` call. Does NOT touch the run lock — each executor
    * keeps its own lease handling (the TS executor's `finally`, the remote path's caller).
    */
-  private async settleRun(run: WorkflowRun, outcome: RunOutcome): Promise<RunResult> {
+  private async settleRun(
+    run: WorkflowRun,
+    outcome: RunOutcome,
+    release?: SuspendReleaseAsk,
+    terminalRelease?: TerminalReleaseAsk,
+  ): Promise<RunResult> {
     // Zombie fence: this turn's lease was lost mid-execution (renew returned false, or drain
     // released it on timeout) — another instance owns and is (re)executing the run. This outcome
     // was computed by a stale executor; report the store's current state instead of writing. The
@@ -8158,6 +8652,8 @@ export class WorkflowEngine {
     // settle-eligible status while it executes.
     if (this.leaseLostRuns.has(run.id)) return this.echoCurrentStatus(run.id);
     const updatedAt = new Date();
+    // A finished run takes no timer wake.
+    if (outcome.kind !== 'suspended') this.disarmTimerWake(run.id);
     if (outcome.kind === 'completed') {
       // This outcome was computed by a turn that started from a possibly-stale run snapshot. If the
       // run reached `cancelled`/`completed`/`dead` WHILE that turn was still executing (e.g. an
@@ -8165,15 +8661,17 @@ export class WorkflowEngine {
       // resurrect/clobber it — the conditional write (status still one of SETTLE_ELIGIBLE_STATUSES) is
       // the guard; the database, not a prior JS read, arbitrates. Also clears any error from an
       // earlier failed-then-retried attempt — a completed run is a success.
-      const applied = await this.store.updateRunIf(
+      const patch = this.withLifecycleMarker(run, {
+        status: 'completed',
+        output: outcome.output,
+        error: undefined,
+        updatedAt,
+      });
+      const applied = await this.writeTerminal(
         run.id,
         SETTLE_ELIGIBLE_STATUSES,
-        this.withLifecycleMarker(run, {
-          status: 'completed',
-          output: outcome.output,
-          error: undefined,
-          updatedAt,
-        }),
+        patch,
+        terminalRelease,
       );
       if (!applied) return this.echoCurrentStatus(run.id);
       this.emit({
@@ -8188,7 +8686,9 @@ export class WorkflowEngine {
     }
     if (outcome.kind === 'failed') {
       const handed = await this.routeFailure(run, outcome.error);
-      if (handed && handed.kind !== 'failed') return this.settleRun(run, handed);
+      if (handed && handed.kind !== 'failed') {
+        return this.settleRun(run, handed, undefined, terminalRelease);
+      }
       const error = handed?.error ?? outcome.error;
       // Same race as the `completed` branch above — guard identically. ADDITIONALLY exclude
       // `failed`: a stray resume of an already-failed run (a redelivered signal, the settle-recheck
@@ -8198,14 +8698,16 @@ export class WorkflowEngine {
       // (observed: a cascade-requeued child's fresh success lost to the stale buffered failure). A
       // legitimate retry always transitions through `pending`/`running` first (requeue flips the
       // status), so it is unaffected.
-      const applied = await this.store.updateRunIf(
+      const patch = this.withLifecycleMarker(run, {
+        status: 'failed',
+        error,
+        updatedAt,
+      });
+      const applied = await this.writeTerminal(
         run.id,
         SETTLE_ELIGIBLE_STATUSES.filter((s) => s !== 'failed'),
-        this.withLifecycleMarker(run, {
-          status: 'failed',
-          error,
-          updatedAt,
-        }),
+        patch,
+        terminalRelease,
       );
       if (!applied) return this.echoCurrentStatus(run.id);
       this.emit({
@@ -8229,16 +8731,60 @@ export class WorkflowEngine {
     // suspend wrote (see takeContinuation), so no later settle, by any instance with any clock, may
     // write that same stamp again, even within the same millisecond.
     const stamp = new Date(Math.max(updatedAt.getTime(), run.updatedAt.getTime() + 1));
-    const applied = await this.store.updateRunIf(
-      run.id,
-      SETTLE_ELIGIBLE_STATUSES,
-      await this.withRunTrace(run, {
-        status: 'suspended',
-        wakeAt: this.reconcileWakeAt(outcome.wakeAt),
-        updatedAt: stamp,
-      }),
-    );
+    let patch = await this.withRunTrace(run, {
+      status: 'suspended',
+      wakeAt: this.reconcileWakeAt(outcome.wakeAt),
+      updatedAt: stamp,
+    });
+    // A turn's own suspend lets go of its lease and re-checks what it waits on in the same write when
+    // the store can (see `StateStore.settleTurn`); `release.done` tells the turn it happened.
+    const carries = release !== undefined && this.store.settleTurn !== undefined;
+    this.carryingTurns.delete(run.id);
+    const held = this.heldSteps.has(run.id) ? await this.takeHeldSteps(run.id, carries) : [];
+    if (held.length > 0) {
+      // The rows commit before their steps are sent. Until that send is confirmed (the result, or
+      // `confirmSends`) they carry a deadline, and the run wakes at it: a process that dies in between
+      // leaves a run any instance finds one lease later, and sends the step for (see `callRemote`).
+      const deadline = this.clock() + this.leaseMs;
+      for (const step of held) step.checkpoint.wakeAt = deadline;
+      patch = { ...patch, wakeAt: Math.min(patch.wakeAt ?? deadline, deadline) };
+    }
+    const combined =
+      release && this.store.settleTurn
+        ? await this.store.settleTurn(run.id, this.instanceId, SETTLE_ELIGIBLE_STATUSES, patch, {
+            ...(held.length > 0 ? { insert: held.map((step) => step.checkpoint) } : {}),
+            release: 'unlessWakeRequested',
+            ...(release.waitSeqs.length ? { waitSeqs: release.waitSeqs } : {}),
+          })
+        : undefined;
+    const applied = combined
+      ? combined.applied
+      : await this.store.updateRunIf(run.id, SETTLE_ELIGIBLE_STATUSES, patch);
     if (!applied) return this.echoCurrentStatus(run.id);
+    if (combined && release) {
+      release.done = combined;
+      // A lease given away on purpose: its renewals stop, and a failing one is not a takeover.
+      const lease = this.executionLeases.get(run.id);
+      if (lease && combined.released) lease.handedOff = true;
+      const sent: Promise<void>[] = [];
+      for (const step of held) {
+        const { seq } = step.checkpoint;
+        if (combined.inserted?.includes(seq)) {
+          sent.push(
+            step.send().then((taken) => {
+              // Not taken: its deadline stays, in case the failure is not recorded either.
+              if (taken) this.noteUnconfirmedSend(step.checkpoint);
+            }),
+          );
+        }
+        // A row this turn did not see is already there: the next turn reads it, now.
+        else combined.settledSeqs = [...combined.settledSeqs, seq];
+      }
+      // The turn ends with its steps on their way, as when each was sent on its own.
+      if (sent.length > 0) await Promise.all(sent);
+    }
+    // A timer this turn parked on: resume when it is due, here, rather than on the next timer poll.
+    if (outcome.wakeAt != null) this.armTimerWake(run.id, outcome.wakeAt);
     run.updatedAt = stamp;
     if (this.turnContinuations.has(run.id)) this.suspendStamps.set(run.id, stamp.getTime());
     this.emit({
@@ -8248,6 +8794,117 @@ export class WorkflowEngine {
       namespace: run.namespace,
     });
     return { runId: run.id, status: 'suspended' };
+  }
+
+  /**
+   * A turn's terminal write: {@link StateStore.updateRunIf}, or, when the turn asked for it
+   * (`release`) and the store can, {@link StateStore.settleTurn}: the same write letting go of this
+   * instance's lease (`release.released` then says the lease went), and answering whether the run
+   * was ever asked for a wake and whether a waiter of its completion exists (the settle's notify skips
+   * the lookups the answer makes needless).
+   */
+  private async writeTerminal(
+    runId: string,
+    expected: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    release: TerminalReleaseAsk | undefined,
+  ): Promise<boolean> {
+    this.carryingTurns.delete(runId);
+    if (this.heldSteps.has(runId)) await this.takeHeldSteps(runId, false);
+    if (!release || !this.store.settleTurn) return this.store.updateRunIf(runId, expected, patch);
+    return this.writeTerminalReleasing(runId, expected, patch, release);
+  }
+
+  private async writeTerminalReleasing(
+    runId: string,
+    expected: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    release: TerminalReleaseAsk,
+  ): Promise<boolean> {
+    const done = await (this.store.settleTurn as NonNullable<StateStore['settleTurn']>).call(
+      this.store,
+      runId,
+      this.instanceId,
+      expected,
+      patch,
+      {
+        release: 'always',
+        waiterProbe: { token: `${CHILD_TOKEN_PREFIX}${runId}`, prefix: runWaitChainPrefix(runId) },
+      },
+    );
+    if (!done.applied) return false;
+    if (done.waiters) this.turnWaiters.set(runId, done.waiters);
+    if (done.woken !== undefined) this.turnWoken.set(runId, done.woken);
+    if (done.released) {
+      release.released = true;
+      // A lease given away on purpose: its renewals stop, and a failing one is not a takeover.
+      const lease = this.executionLeases.get(runId);
+      if (lease) lease.handedOff = true;
+    }
+    return true;
+  }
+
+  /**
+   * What a run's terminal write found of the waiters its settle notifies (see
+   * {@link SettleTurnOptions.waiterProbe}): none means the notify needs no lookup. Kept for the
+   * turn that wrote it (cleared when the turn ends).
+   */
+  private readonly turnWaiters = new Map<string, { token: boolean; prefix: boolean }>();
+  /** Whether a run's terminal write found a wake ever requested (see {@link TurnSettle.woken}). */
+  private readonly turnWoken = new Map<string, boolean>();
+
+  /**
+   * Runs whose terminal write left their lifecycle owed set unresolved (see
+   * {@link withLifecycleMarker}): their live publish resolves it whatever the fleet read says by
+   * then. An entry whose write did not apply is dropped by the run's next terminal event, and the
+   * set is bounded.
+   */
+  private readonly unresolvedSettles = new Set<string>();
+
+  /**
+   * Arm this instance's wake for `runId`, suspended on a timer due at `wakeAt` (replacing any wake it
+   * had): when it fires, the run is resumed like any wake (through the run queue when there is one)
+   * — the lease arbitrates, and a turn that finds its timer not yet due (or the run moved on) parks
+   * again. Only within {@link WorkflowEngineDeps.timerWakeHorizonMs}; later timers are the poll's.
+   */
+  private armTimerWake(runId: string, wakeAt: number): void {
+    // Only on the real clock: a real-time delay means nothing against a custom (test) clock, whose
+    // timers stay the poll's.
+    if (this.draining || this.timerWakeHorizonMs === 0 || this.customClock) return;
+    const delay = wakeAt - this.clock();
+    if (delay > this.timerWakeHorizonMs) return;
+    this.disarmTimerWake(runId);
+    const timer = setTimeout(
+      () => {
+        this.timerWakes.delete(runId);
+        if (this.draining) return;
+        if (this.runQueue) {
+          this.trackEffect(
+            Promise.resolve(this.dispatchRun(runId, 'wake', { lookup: true })).catch(
+              () => undefined,
+            ),
+          );
+          return;
+        }
+        this.trackEffect(
+          this.resumeImplicit(runId).then(
+            () => undefined,
+            () => undefined,
+          ),
+        );
+      },
+      // A millisecond past due, so the turn's own clock reads the timer as due.
+      Math.max(0, delay) + 1,
+    );
+    (timer as { unref?: () => void }).unref?.();
+    this.timerWakes.set(runId, timer);
+  }
+
+  private disarmTimerWake(runId: string): void {
+    const timer = this.timerWakes.get(runId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.timerWakes.delete(runId);
   }
 
   /**
@@ -9420,8 +10077,10 @@ export class WorkflowEngine {
     run: WorkflowRun,
     outcome: RunOutcome,
     compensations: Compensation[],
+    release?: SuspendReleaseAsk,
+    terminalRelease?: TerminalReleaseAsk,
   ): Promise<RunResult> {
-    const settled = await this.settleRun(run, outcome);
+    const settled = await this.settleRun(run, outcome, release, terminalRelease);
     if (settled.status !== 'cancelling' || this.leaseLostRuns.has(run.id)) return settled;
     return this.compensateAndCancel(run, compensations);
   }
@@ -9494,9 +10153,11 @@ export class WorkflowEngine {
   ): Promise<RunResult> {
     // First execution of an enqueued run: mark it running and announce the start, BEFORE the singleton
     // gate, so an admitted run's body never starts while it still reads `pending`. A resumed run is
-    // already past `pending`, so this fires exactly once.
-    if (run.status === 'pending') {
-      if (!(await this.markStarted(run, registered?.singleton !== undefined))) {
+    // already past `pending`, so this fires exactly once. `beginTurn` may have started it already (see
+    // `startableWorkflows`): announce that start too.
+    const startedByTurn = this.turnStarted.delete(run.id);
+    if (run.status === 'pending' || startedByTurn) {
+      if (!startedByTurn && !(await this.markStarted(run, registered?.singleton !== undefined))) {
         // No longer `pending` (cancelled or deleted since it was read): nothing to run.
         await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
         return await this.echoCurrentStatus(run.id);
@@ -9536,9 +10197,14 @@ export class WorkflowEngine {
     // this resume wakes on, or one written later in this same execution) is absent from the map, and
     // the ctx falls back to the live store for any absent seq — so replay semantics are unchanged.
     // A warm continuation already replayed its prefix: it reads only what lies past its park point.
-    const snapshot = cont ? [] : await this.replayCheckpoints(run.id);
+    // The history `beginTurn` read with the lease, when it did: what the turn replays from, and its
+    // frontier (see `HistoryFrontier`), past which the body's reads cost nothing.
+    const prefetched = this.turnHistory.get(run.id);
+    this.turnHistory.delete(run.id);
+    const snapshot = cont ? [] : (prefetched?.history ?? (await this.replayCheckpoints(run.id)));
     const replay = cont ? cont.replay : new Map<number, StepCheckpoint>();
     for (const cp of snapshot) replay.set(cp.seq, cp);
+    const frontier = !cont && prefetched ? new HistoryFrontier(prefetched.frontier) : undefined;
     if (!cont && stickyOk) {
       cont = new StickyContinuation(run.id, fn, run.workflowVersion, compensations, replay, (c) =>
         this.sticky.evict(c.runId),
@@ -9548,10 +10214,16 @@ export class WorkflowEngine {
     let parkedTurn = false;
     let suspendedOnFan: FanJoin | undefined;
     let settledSuspended = false;
+    // Set when the suspend's own write already let go of the lease (`true`) or found a wake keeping
+    // it (`false`); undefined when the lease is still to be let go of the usual way.
+    let releasedWithSuspend: boolean | undefined;
+    // Set when the turn's terminal write let go of the lease too (see `writeTerminal`).
+    const terminalRelease: TerminalReleaseAsk = {};
+    this.carryingTurns.add(run.id);
     const ctx = warm
       ? undefined
       : createWorkflowCtx(
-          this.ctxHostFor(replay, run.namespace, cont),
+          this.ctxHostFor(replay, run.namespace, cont, true, frontier),
           run.id,
           compensations,
           run.workflow,
@@ -9601,7 +10273,13 @@ export class WorkflowEngine {
       if (this.takeCancelIntent(run.id)) {
         return await this.compensateAndCancel(run, compensations);
       }
-      return await this.settleOrUnwind(run, { kind: 'completed', output }, compensations);
+      return await this.settleOrUnwind(
+        run,
+        { kind: 'completed', output },
+        compensations,
+        undefined,
+        terminalRelease,
+      );
     } catch (err) {
       if (err instanceof ContinueAsNew) {
         // Hand off to a fresh execution with a clean history: persist the next run (`<id>~N`), then
@@ -9689,10 +10367,12 @@ export class WorkflowEngine {
         if (this.takeCancelIntent(run.id)) {
           return await this.compensateAndCancel(run, compensations);
         }
+        const release: SuspendReleaseAsk = { waitSeqs: err.waitSeqs ?? [] };
         const settled = await this.settleOrUnwind(
           run,
           { kind: 'suspended', wakeAt: err.wakeAt },
           compensations,
+          release,
         );
         const stamp = this.suspendStamps.get(run.id);
         this.suspendStamps.delete(run.id);
@@ -9705,7 +10385,11 @@ export class WorkflowEngine {
         // all with reconcileMs: 0). Re-check the seqs this suspension waits on and re-drive if one
         // already settled.
         if (settled.status === 'suspended' && err.waitSeqs?.length) {
-          this.recheckWaitSeqs(run.id, err.waitSeqs, true);
+          if (release.done) {
+            this.redriveSettledWait(run.id, err.waitSeqs, release.done.settledSeqs);
+          } else {
+            this.recheckWaitSeqs(run.id, err.waitSeqs, true);
+          }
         }
         if (settled.status === 'suspended' && err.stepFans?.length) {
           this.recheckStepFans(run.id, err.stepFans);
@@ -9713,6 +10397,7 @@ export class WorkflowEngine {
         if (settled.status === 'suspended') {
           suspendedOnFan = err.fan;
           settledSuspended = true;
+          releasedWithSuspend = release.done?.released;
         }
         return settled;
       }
@@ -9736,7 +10421,13 @@ export class WorkflowEngine {
         await this.runCompensation(run, comp, i);
       }
       // The saga is undone already: a cancel persisted meanwhile only needs the `cancelled` settle.
-      return await this.settleOrUnwind(run, { kind: 'failed', error }, []);
+      return await this.settleOrUnwind(
+        run,
+        { kind: 'failed', error },
+        [],
+        undefined,
+        terminalRelease,
+      );
     } finally {
       // Release the recovery lease once the run reaches a terminal/suspended state, so the
       // next instance (or the timer poller) can pick it up promptly. Owner-scoped: if this turn's
@@ -9759,10 +10450,24 @@ export class WorkflowEngine {
       if (cont && this.turnContinuations.get(run.id) === cont) {
         this.turnContinuations.delete(run.id);
       }
+      // A local step this turn left unsettled (a drain, a lost lease) must not write its marker later.
+      // A parked sticky body has no local step in flight: its steps settle before the body parks.
+      this.dropRunningMarkers(run.id);
+      this.carryingTurns.delete(run.id);
+      if (this.heldSteps.has(run.id)) {
+        // The turn ended without writing its outcome that way (a cancel, a lost lease,
+        // continue-as-new, a failed write): the steps it called are recorded and sent all the same.
+        await this.takeHeldSteps(run.id, false).catch(() => undefined);
+      }
       let released = true;
       try {
-        if (settledSuspended) released = await this.letGoOfSuspendedTurn(run.id);
-        else await this.store.releaseRunLock(run.id, this.instanceId);
+        if (settledSuspended && releasedWithSuspend === true) {
+          // Let go of already, in the suspend's write: only the reasons this turn served remain.
+          const served = this.turnServedWakes.get(run.id);
+          if (served && served.size > 0) this.trackEffect(this.dropWakeReasons(run.id, served));
+        } else if (settledSuspended) released = await this.letGoOfSuspendedTurn(run.id);
+        else if (!terminalRelease.released)
+          await this.store.releaseRunLock(run.id, this.instanceId);
       } catch (releaseErr) {
         console.warn(
           `[adonis-durable] releasing the lease of run ${run.id} failed (it expires on its own and recovery re-drives): ${
@@ -10047,10 +10752,14 @@ export class WorkflowEngine {
     replay?: Map<number, StepCheckpoint>,
     runNamespace?: string | undefined,
     sticky?: StickyContinuation,
+    replayComplete = false,
+    frontier?: HistoryFrontier,
   ): CtxHost {
     return {
       store: this.store,
       replay,
+      replayComplete: replay !== undefined && replayComplete,
+      frontier,
       sticky,
       clock: this.clock,
       stepSignal: this.drainAbort.signal,
@@ -10434,6 +11143,12 @@ export class WorkflowEngine {
       //  - the opt-in `remoteRedispatchMs` lease, which replaces it: silence past the lease alone.
       let evidence: string | undefined;
       if (this.remoteRedispatchMs == null) {
+        if (existing.wakeAt != null) {
+          // Parked with this step not known to be sent (see `holdStep`).
+          if (this.clock() < existing.wakeAt) throw new WorkflowSuspended(existing.wakeAt, [seq]);
+          await this.sendUnconfirmedStep(existing, transport, admission?.priority);
+          existing = { ...existing, wakeAt: undefined };
+        }
         const verdict = await this.lostStepVerdict(existing, transport);
         if (verdict.evidence === undefined) throw new WorkflowSuspended(verdict.wakeAt, [seq]);
         evidence = verdict.evidence;
@@ -10686,10 +11401,7 @@ export class WorkflowEngine {
     }
     const id = stepId(runId, seq);
     const enqueuedAt = new Date();
-    const insert = this.store.insertCheckpointIfAbsent as NonNullable<
-      StateStore['insertCheckpointIfAbsent']
-    >;
-    const wrote = await insert.call(this.store, {
+    const checkpoint: StepCheckpoint = {
       runId,
       seq,
       name: step.name,
@@ -10704,23 +11416,242 @@ export class WorkflowEngine {
       enqueuedAt,
       startedAt: enqueuedAt, // placeholders until the worker result lands
       finishedAt: enqueuedAt,
-    });
-    if (!wrote) return false;
-    await this.dispatchRemoteTask({
-      runId,
-      seq,
-      name: step.name,
-      stepId: id,
-      group: token,
-      input: validInput,
-      priority: admission?.priority,
-      attempt: 1,
-      transport,
-      enqueuedAt,
-      replyHere: parallelGroup === undefined,
-    });
-    this.emit({ type: 'step.started', runId, seq, name: step.name, kind: 'remote' });
+    };
+    const dispatch = () =>
+      this.dispatchRemoteTask({
+        runId,
+        seq,
+        name: step.name,
+        stepId: id,
+        group: token,
+        input: validInput,
+        priority: admission?.priority,
+        attempt: 1,
+        transport,
+        enqueuedAt,
+        replyHere: parallelGroup === undefined,
+      });
+    const started = () =>
+      this.emit({ type: 'step.started', runId, seq, name: step.name, kind: 'remote' });
+    if (
+      parallelGroup === undefined &&
+      this.holdStep(runId, {
+        checkpoint,
+        send: () => {
+          started();
+          return dispatch().then(
+            () => true,
+            (err) => {
+              // The turn that called the step has parked: the failed send settles the step instead, and
+              // its retries or the body handle it as they would the worker's failure. Not awaited: it
+              // resumes the run, behind the turn this send is part of.
+              this.trackEffect(
+                this.completeRemoteResult({
+                  runId,
+                  seq,
+                  stepId: id,
+                  status: 'failed',
+                  error: {
+                    message: `could not dispatch step "${step.name}": ${
+                      err instanceof Error ? err.message : String(err)
+                    }`,
+                    retryable: true,
+                  },
+                }),
+              );
+              return false;
+            },
+          );
+        },
+      })
+    ) {
+      return true;
+    }
+    const insert = this.store.insertCheckpointIfAbsent as NonNullable<
+      StateStore['insertCheckpointIfAbsent']
+    >;
+    if (!(await insert.call(this.store, checkpoint))) return false;
+    await dispatch();
+    started();
     return true;
+  }
+
+  /**
+   * Hold a step's `pending` row for the suspend of the turn that called it, which is usually the very
+   * next thing that turn does: one commit instead of two. `false` when it cannot be held (no turn to
+   * carry it, a store that does not fold). A turn that does not suspend within a few rounds of the
+   * event loop is still running something else beside this step, so the row is written, and the step
+   * sent, on its own ({@link writeHeldSteps}).
+   */
+  private holdStep(runId: string, step: HeldStep): boolean {
+    if (
+      !this.carryingTurns.has(runId) ||
+      !this.store.foldsTurnWrites ||
+      !this.store.settleTurn ||
+      !this.store.renewCheckpointLease
+    ) {
+      return false;
+    }
+    // Its own deadline on the row is the lost-dispatch lease there.
+    if (this.remoteRedispatchMs != null) return false;
+    const entry = this.heldSteps.get(runId) ?? { held: [], writing: new Set() };
+    if (entry.held.length >= HELD_STEPS_MAX) return false;
+    this.heldSteps.set(runId, entry);
+    entry.held.push(step);
+    let rounds = 3;
+    const wait = () => {
+      if (!entry.held.includes(step)) return;
+      rounds -= 1;
+      if (rounds > 0) setImmediate(wait);
+      else this.writeHeldSteps(runId);
+    };
+    setImmediate(wait);
+    return true;
+  }
+
+  private noteUnconfirmedSend(cp: StepCheckpoint): void {
+    const deadline = cp.wakeAt as number;
+    this.unconfirmedSends.set(`${cp.runId}:${cp.seq}`, {
+      runId: cp.runId,
+      seq: cp.seq,
+      deadline,
+      at: Date.now(),
+    });
+    this.armConfirm();
+  }
+
+  private armConfirm(): void {
+    if (this.confirmTimer !== undefined || this.unconfirmedSends.size === 0) return;
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = undefined;
+      this.trackEffect(this.confirmSends(this.leaseMs / 3).finally(() => this.armConfirm()));
+    }, this.leaseMs / 6);
+    this.confirmTimer.unref?.();
+  }
+
+  /**
+   * Take the deadline off the rows of steps that were sent at least `olderThanMs` ago and have no
+   * result yet. A step that finishes sooner costs nothing here: its settle clears the deadline. Well
+   * within the lease, so a slow step of a live instance is never taken for an unsent one.
+   */
+  private async confirmSends(olderThanMs: number): Promise<void> {
+    const before = Date.now() - olderThanMs;
+    const due: Array<[string, { runId: string; seq: number; deadline: number }]> = [];
+    for (const entry of this.unconfirmedSends) {
+      if (entry[1].at > before) break; // in the order they were sent
+      due.push(entry);
+    }
+    for (let i = 0; i < due.length; i += 50) {
+      await Promise.all(
+        due.slice(i, i + 50).map(async ([key, { runId, seq, deadline }]) => {
+          try {
+            await this.store.renewCheckpointLease?.(runId, seq, deadline, undefined);
+            this.unconfirmedSends.delete(key);
+          } catch {
+            // Tried again at the next round.
+          }
+        }),
+      );
+    }
+  }
+
+  /**
+   * A `pending` step whose row says it may never have been sent, past that row's deadline: the
+   * instance that parked the run died before the send, or right after it. Send it again under the same
+   * key, unless this instance knows it was sent or the broker still holds it, and clear the deadline.
+   */
+  private async sendUnconfirmedStep(
+    cp: StepCheckpoint,
+    transport: string | undefined,
+    priority: number | undefined,
+  ): Promise<void> {
+    const id = cp.stepId ?? stepId(cp.runId, cp.seq);
+    const group = cp.workerGroup ?? sanitizeQueueToken(cp.name);
+    if (!this.unconfirmedSends.has(`${cp.runId}:${cp.seq}`)) {
+      const presence = await this.pool.inspectDispatch(
+        {
+          runId: cp.runId,
+          seq: cp.seq,
+          stepId: id,
+          name: cp.name,
+          group,
+          attempt: cp.attempts,
+          key: dispatchKey(id, cp.attempts, cp.enqueuedAt),
+        },
+        transport,
+      );
+      if (presence.state !== 'held') {
+        await this.dispatchRemoteTask({
+          runId: cp.runId,
+          seq: cp.seq,
+          name: cp.name,
+          stepId: id,
+          group,
+          input: cp.input,
+          attempt: cp.attempts,
+          priority,
+          transport,
+          enqueuedAt: cp.enqueuedAt,
+          replyHere: true,
+        });
+        this.emit({
+          type: 'step.started',
+          runId: cp.runId,
+          seq: cp.seq,
+          name: cp.name,
+          kind: 'remote',
+          redispatched: true,
+        });
+        console.warn(
+          `[adonis-durable] sent step "${cp.name}" of run ${cp.runId} (seq ${cp.seq}) again: the instance that recorded it died before confirming it was sent (a step that did reach a worker may run twice)`,
+        );
+      }
+    }
+    // After the send: dying in between only repeats it.
+    await this.store.renewCheckpointLease?.(cp.runId, cp.seq, cp.wakeAt, undefined);
+    this.unconfirmedSends.delete(`${cp.runId}:${cp.seq}`);
+  }
+
+  /** Write the rows a turn still holds and send their steps, without waiting for its suspend. */
+  private writeHeldSteps(runId: string): void {
+    const entry = this.heldSteps.get(runId);
+    if (!entry) return;
+    for (const step of entry.held.splice(0)) {
+      const insert = this.store.insertCheckpointIfAbsent as NonNullable<
+        StateStore['insertCheckpointIfAbsent']
+      >;
+      const write = insert
+        .call(this.store, step.checkpoint)
+        .then(async (wrote) => {
+          if (wrote) {
+            await step.send();
+            return;
+          }
+          // A row this turn did not see is there: its next turn reads it.
+          this.trackEffect(this.resumeImplicit(runId));
+        })
+        .catch((cause) => {
+          entry.error ??= { cause };
+        })
+        .finally(() => entry.writing.delete(write));
+      entry.writing.add(write);
+    }
+  }
+
+  /**
+   * The rows left for this turn's suspend to carry, once the ones being written on their own are in.
+   * With `carry` false (the turn ends another way) those are written on their own too. Throws what a
+   * write threw: the turn must not park on a step that was never recorded.
+   */
+  private async takeHeldSteps(runId: string, carry: boolean): Promise<HeldStep[]> {
+    const entry = this.heldSteps.get(runId);
+    if (!entry) return [];
+    if (!carry) this.writeHeldSteps(runId);
+    const held = entry.held.splice(0);
+    while (entry.writing.size > 0) await Promise.all(entry.writing);
+    this.heldSteps.delete(runId);
+    if (entry.error) throw entry.error.cause;
+    return held;
   }
 
   /**
@@ -10989,7 +11920,9 @@ export class WorkflowEngine {
    */
   private stepIsWaiting(cp: StepCheckpoint): boolean {
     // Silent past the lost-step recovery window: `callRemote` looks for the evidence it is lost.
-    if (this.remoteRedispatchMs == null) return !this.silentPastRecoveryWindow(cp);
+    if (this.remoteRedispatchMs == null) {
+      return cp.wakeAt == null && !this.silentPastRecoveryWindow(cp);
+    }
     return cp.wakeAt != null && this.clock() < cp.wakeAt;
   }
 
@@ -11148,6 +12081,11 @@ export class WorkflowEngine {
       // Every task sent here is durably suspended on (a `timeoutMs` step dispatches elsewhere), so it
       // asks for liveness beats whenever a silence window judges it.
       ...(this.livenessBeatMs !== undefined ? { livenessBeatMs: this.livenessBeatMs } : {}),
+      // Nothing here waits on a pickup beat (no `timeoutMs` window to hand over), so, as for a fan
+      // step, it is sent once the step has run a second, not for one that settles sooner: one Redis
+      // publish (or heartbeat row) less per step, to every engine. Not under a silence window short
+      // enough for that second to matter.
+      ...(this.lazyPickupBeat ? { lazyPickupBeat: true } : {}),
     };
     if (task.enqueuedAt)
       remote[DISPATCH_KEY] = dispatchKey(task.stepId, task.attempt, task.enqueuedAt);
@@ -11391,7 +12329,9 @@ export class WorkflowEngine {
     );
     this.trackEffect(resumed);
     const owed = this.owedDurably(run);
-    if (owed === undefined) return;
+    // A run parked with an unconfirmed send is due within a lease anyway: nothing to mark, but its
+    // result is acknowledged when its turn ends, as any other's.
+    if (owed === undefined && run?.status !== 'suspended') return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       resumed,
@@ -11400,7 +12340,7 @@ export class WorkflowEngine {
       }),
     ]);
     clearTimeout(timer);
-    if (served) return;
+    if (served || owed === undefined) return;
     // Refused: the wake already asked the lease holder for a turn, durably, unless that failed.
     if (refusal !== undefined && (await refusal) !== 'failed') return;
     if (owed === 'mark') {
@@ -11692,8 +12632,9 @@ export class WorkflowEngine {
     // Never rejects as a whole: the batch call rejecting wrote nothing, so the entries are then
     // settled one by one and a failing one fails only its own result.
     let rows: Array<SettledStepResult | null | { error: unknown }>;
+    const lease = this.leaseWithSettle(runId);
     try {
-      rows = await settle(entries);
+      rows = await settle(entries, lease ? { lease } : undefined);
     } catch (err) {
       if (entries.length === 1) {
         rows = [{ error: err }];
@@ -11723,12 +12664,18 @@ export class WorkflowEngine {
       const cp = row.checkpoint;
       // The run as it read when this result settled: what the resume owes it (see `resumeOwed`).
       run ??= { id: runId, status: row.run.status, wakeAt: row.run.wakeAt } as WorkflowRun;
+      if (row.leased) {
+        // Leased with the settle: the resume below runs its turn on it, as after a claim.
+        this.claimedRuns.set(runId, row.leased);
+        this.lockedForTurn.add(runId);
+      }
       try {
         await this.releaseQueueSlot(cp);
       } catch (error) {
         // Written but not acknowledged: the redelivery finds the step settled and re-drives.
         outcomes[index] = { error };
       }
+      this.unconfirmedSends.delete(`${runId}:${cp.seq}`);
       if (cp.status === 'completed') parked?.hint(cp);
       this.emit({
         type: result.status === 'completed' ? 'step.completed' : 'step.failed',
@@ -11787,6 +12734,31 @@ export class WorkflowEngine {
       }
     }
     return outcomes;
+  }
+
+  /**
+   * The lease to take in the write that settles a result of `runId`, when the turn it owes is sure to
+   * run here at once: this instance holds the run's parked body (so the turn reads no history) and
+   * nothing of the run is in flight. Otherwise the turn takes its lease as usual.
+   */
+  private leaseWithSettle(runId: string): SettleLease | undefined {
+    if (
+      !this.store.foldsTurnWrites ||
+      this.draining ||
+      !this.sticky.has(runId) ||
+      this.runGates.has(runId) ||
+      this.claimedRuns.has(runId) ||
+      this.lockedForTurn.has(runId) ||
+      this.executionLeases.has(runId)
+    ) {
+      return undefined;
+    }
+    const nowMs = this.clock();
+    return {
+      owner: this.instanceId,
+      leaseUntilMs: nowMs + this.leaseMs,
+      nowMs,
+    };
   }
 
   /**

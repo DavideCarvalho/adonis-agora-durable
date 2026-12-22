@@ -258,11 +258,22 @@ export interface BaseDurableConfig {
   /**
    * Persist a `running` checkpoint the moment a **local** step's body begins, so an in-flight step is
    * visible in the dashboard and the REST/CLI listings before it finishes — not only once it settles.
-   * Default `true`. Set `false` on hot paths with many short local steps to halve their checkpoint
-   * writes; the live `step.started` event still fires either way, so you only lose the visibility that
-   * survives a page reload.
+   * Default `true`. `{ afterMs }` writes it only for a body still running after `afterMs` (a faster
+   * step writes one checkpoint instead of two, a slow one still shows as running). Set `false` on hot
+   * paths with many short local steps to halve their checkpoint writes; the live `step.started` event
+   * still fires either way, so you only lose the visibility that survives a page reload.
    */
-  trackStepStart?: boolean;
+  trackStepStart?: boolean | { afterMs: number };
+  /**
+   * How an instance learns about work another instance created. `'poll'` (default, as before): other
+   * instances find it on their next poll (or through the control plane's `enqueued` message when one
+   * is configured). `'push'` (opt-in): without a control plane, a Postgres store carries "there is
+   * work" over `LISTEN/NOTIFY` on one extra, dedicated database connection per long-running process
+   * (it needs session-mode pooling or a direct connection: not PgBouncer in transaction mode); an
+   * idle worker then polls as a safety net every 30 s at most (`worker.maxIdleIntervalMs`). Timers a
+   * turn of this process parked on are woken in-process either way.
+   */
+  wakeups?: 'push' | 'poll';
   /** Recovery lease duration in ms. Default 30s. */
   leaseMs?: number;
   /**
@@ -448,6 +459,14 @@ export interface BaseDurableConfig {
    * cost of more registry reads. Default 5000. A non-finite or sub-1 value falls back to the default.
    */
   blockedPollMs?: number;
+  /**
+   * A turn that suspends on a timer due within this many ms (a `ctx.sleep`, a deadline) arms an
+   * in-process wake for it on the instance that suspended it, so the run resumes when the timer is due
+   * instead of on the next timer poll; with a run queue the wake is enqueued instead. A hint only: the
+   * lease arbitrates and the timer poll still resumes the run if this process goes away. Never armed
+   * under a custom engine `clock`; `drain()` disarms it. `0` turns it off. Default 300 000 (5 min).
+   */
+  timerWakeHorizonMs?: number;
   /**
    * Opt-in liveness window (ms) for a remote (polyglot) workflow TURN. A dispatched turn with no
    * decision and no run-scoped heartbeat for this long is presumed lost and re-driven: a fresh turn

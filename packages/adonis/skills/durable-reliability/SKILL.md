@@ -63,8 +63,11 @@ export const chargeCard = defineStep(
 `FatalError` carries `retryable: false`, which the step result builders read; a
 worker in another runtime gets the same effect by throwing any error with
 `retryable: false` (and an optional `code`). A dispatched step WITHOUT `timeoutMs` takes the durable path: failure → persist
-`wakeAt = now + backoff(attempt)` on the checkpoint → suspend → the timer poller
-re-dispatches. Crash-safe, never held in memory.
+`wakeAt = now + backoff(attempt)` on the checkpoint → suspend → wake and
+re-dispatch when it is due. The wake time is persisted (the timer poll is the
+fallback), and a due time within `timerWakeHorizonMs` (default 5 minutes) also
+arms an in-process timer on the suspending instance, so it wakes within
+milliseconds of its due time. Crash-safe.
 
 ## Core patterns
 
@@ -109,7 +112,8 @@ Source: `docs/reliability/sagas.mdx`.
 ### Pattern 2 — flow-control queues + fleet-wide admission
 
 Cap concurrency/rate durably — a blocked call re-suspends with a persisted
-`retryAt`, driven by the timer poller (nothing waits in memory):
+`retryAt` and retries when due (the timer poll is the fallback; a due time
+within `timerWakeHorizonMs`, default 5 minutes, also wakes in process):
 
 ```ts no-check title="config/durable.ts"
 queues: [{ name: 'emails', concurrency: 10, rateLimit: { limit: 1000, periodMs: 3_600_000 } }],
@@ -204,10 +208,10 @@ Source: `docs/reliability/retention.mdx`.
 
 ### Pattern 4 — the stuck-run playbook
 
-A lost remote dispatch self-heals by default only with evidence nobody runs
-it (the lost-step recovery in the nets below): otherwise the run cycles
-`suspended → reconcile → suspended` with no error, leaving the step to
-`durable:runs --stale` / `onStalled`. The stranded
+A remote step whose dispatch was confirmed and then lost self-heals by default
+only with evidence nobody runs it (the lost-step recovery in the nets below):
+otherwise the run cycles `suspended → reconcile → suspended` with no error,
+leaving the step to `durable:runs --stale` / `onStalled`. The stranded
 signature: status `suspended`, stale `updatedAt`, newest checkpoint
 `kind: 'remote' / status: 'pending'`, old `enqueuedAt`. Find it, then heal it:
 
@@ -242,17 +246,21 @@ The nets:
    with no `timeoutMs` runs (`RemoteTask.livenessBeatMs`, every 15 s at the
    default; marked `liveness`, no progress, never rearm `timeoutMs`), so a long
    step that never calls `log.heartbeat()` still reads as alive. A `pending`
-   step is re-dispatched (same `stepId`, `attempts + 1`, bounded by
-   `remoteRedispatchMax`, default 10, then `remote_step_lost`) only when it has
-   had no heartbeat for the window AND every live worker of its group sends
-   liveness beats (`WorkerStatus.stepLiveness`) AND the broker no longer holds
-   the job (`Transport.inspectDispatch` → `gone`: `bullmq` looks the job up by
-   its dispatch-key id — missing/completed/failed; `db` checks the task row;
+   step whose dispatch was confirmed is re-dispatched (same `stepId`,
+   `attempts + 1`, bounded by `remoteRedispatchMax`, default 10, then
+   `remote_step_lost`) only when it has had no heartbeat for the window AND
+   every live worker of its group sends liveness beats
+   (`WorkerStatus.stepLiveness`) AND the broker no longer holds the job
+   (`Transport.inspectDispatch` → `gone`: `bullmq` looks the job up by its
+   dispatch-key id — missing/completed/failed; `db` checks the task row;
    `queue`/in-process cannot tell). Also waits out a boot grace (2 min). Without
    that evidence it only logs why and leaves the step to `durable:runs --stale`
-   / `onStalled`. Runs in the run's replay under the run lease (one re-dispatch
-   across replicas); a late result of the lost attempt is dropped by the
-   conditional settle. Does not cover a polyglot `call` fan-out. A custom
+   / `onStalled`. Before that confirmation, a `pending` row committed with its
+   suspend (carrying the lease deadline) is re-sent one lease later by the next
+   instance that replays it, under the same dispatch key and `attempts` — the
+   crash-between-commit-and-send case, not a lost step. Runs in the run's
+   replay under the run lease (one re-dispatch across replicas); a late result
+   of the lost attempt is dropped by the conditional settle. Does not cover a polyglot `call` fan-out. A custom
    transport gives the evidence by implementing `inspectDispatch` (never
    throws) and running handlers through `runStepHandler` (it sends the beats)
    with `stepLiveness: true` on its worker heartbeat status.
@@ -336,10 +344,12 @@ export default defineConfig({ lostStepRecoveryMs: 10 * 60_000 })
 // or engine.redispatchPending(runId) right now
 ```
 
-Mechanism: the recovery re-dispatches only when every live worker of the group
-sends liveness beats and the broker shows the job gone; otherwise the reconcile
-replay re-suspends (logging `is not re-dispatched: <reason>` once per attempt),
-because the engine cannot tell a dead worker from a slow one that does not beat.
+Mechanism: once a step's send was confirmed, the recovery re-dispatches only
+when every live worker of the group sends liveness beats and the broker shows
+the job gone; otherwise the reconcile replay re-suspends (logging `is not
+re-dispatched: <reason>` once per attempt), because the engine cannot tell a
+dead worker from a slow one that does not beat. A row whose send was never
+confirmed is re-sent one lease later under the same key.
 Source: `docs/reliability/failure-modes.mdx`.
 
 ### HIGH tuning detection windows below the slowest real step

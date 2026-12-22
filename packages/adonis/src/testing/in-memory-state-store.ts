@@ -1,5 +1,6 @@
 import type {
   AttributeFilter,
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointQuery,
   CheckpointStat,
@@ -14,14 +15,18 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleLease,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  TurnSettle,
+  TurnStart,
   WorkflowRun,
 } from '../interfaces.js';
-import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES } from '../interfaces.js';
+import { RECOVERABLE_RUN_STATUSES, SETTLEABLE_RUN_STATUSES, turnStartKey } from '../interfaces.js';
 import { namespaceMatches, normalizeNamespace } from '../namespaces.js';
 import { checkpointStatsOf, queryCheckpointsOf } from '../run-detail-summary.js';
 import { mergeRunFacetRows } from '../run-facets.js';
@@ -143,7 +148,9 @@ export class InMemoryStateStore implements StateStore {
   // whole suite): many specs pin the store calls the engine makes without them.
   readonly settleResultsIfPending?: (
     results: StepResultSettlement[],
+    opts?: { lease?: SettleLease | undefined },
   ) => Promise<(SettledStepResult | null)[]>;
+  readonly foldsTurnWrites?: boolean;
   readonly insertCheckpointIfAbsent?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   readonly tryLockRunAndGet?: (
     runId: string,
@@ -158,6 +165,20 @@ export class InMemoryStateStore implements StateStore {
     nowMs: number,
     namespace?: string,
   ) => Promise<WorkflowRun[]>;
+  readonly beginTurn?: (
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ) => Promise<TurnStart | null>;
+  readonly settleTurn?: (
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ) => Promise<TurnSettle>;
   private readonly roundTripMethods: boolean;
 
   constructor(opts: { roundTripMethods?: boolean } = {}) {
@@ -165,7 +186,22 @@ export class InMemoryStateStore implements StateStore {
       opts.roundTripMethods ??
       (typeof process !== 'undefined' && process.env.DURABLE_TEST_ROUND_TRIP_METHODS === '1');
     if (this.roundTripMethods) {
-      this.settleResultsIfPending = (results) => this.settleResultsFallback(results);
+      this.foldsTurnWrites = true;
+      this.settleResultsIfPending = async (results, opts) => {
+        const settled = await this.settleResultsFallback(results);
+        const first = settled.find((s) => s !== null);
+        const lease = opts?.lease;
+        if (!lease || !first || first.run.status !== 'suspended') return settled;
+        const { runId } = first.checkpoint;
+        const leased = await this.lockAndGetFallback(
+          runId,
+          lease.owner,
+          lease.leaseUntilMs,
+          lease.nowMs,
+        );
+        if (leased) first.leased = leased;
+        return settled;
+      };
       this.insertCheckpointIfAbsent = (cp) => this.insertIfAbsentFallback(cp);
       this.tryLockRunAndGet = (runId, owner, until, now) =>
         this.lockAndGetFallback(runId, owner, until, now);
@@ -178,7 +214,99 @@ export class InMemoryStateStore implements StateStore {
         }
         return claimed;
       };
+      this.beginTurn = (runId, owner, until, now, o) =>
+        this.beginTurnFallback(runId, owner, until, now, o);
+      this.settleTurn = (runId, owner, expected, patch, o) =>
+        this.settleTurnFallback(runId, owner, expected, patch, o);
     }
+  }
+
+  /**
+   * {@link StateStore.beginTurn} composed from this store's own overridable steps (the lease, the
+   * read, the start, the history), so a test subclass that holds or fails one of them stages the
+   * same races as against the separate calls. Everything after the lease is read under it.
+   */
+  private async beginTurnFallback(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts: BeginTurnOptions = {},
+  ): Promise<TurnStart | null> {
+    if (!(await this.tryLockRun(runId, owner, leaseUntilMs, nowMs))) return null;
+    const run = await this.getRun(runId);
+    if (!run || opts.skipStatuses?.includes(run.status)) {
+      await this.releaseRunLock(runId, owner);
+      return null;
+    }
+    let started = false;
+    if (
+      run.status === 'pending' &&
+      opts.startWorkflows?.includes(turnStartKey(run.workflow, run.workflowVersion)) === true
+    ) {
+      const updatedAt = new Date(nowMs);
+      started = await this.updateRunIf(runId, ['pending'], { status: 'running', updatedAt });
+      if (started) {
+        run.status = 'running';
+        run.updatedAt = updatedAt;
+      } else {
+        const current = await this.getRun(runId);
+        if (!current) return null;
+        Object.assign(run, current);
+      }
+    }
+    if (opts.history !== true) return { run, started };
+    const history = await this.listCheckpointsForReplay(runId);
+    let frontier = -1;
+    for (const cp of history) if (cp.seq > frontier) frontier = cp.seq;
+    for (const waiter of this.signalWaiters.values()) {
+      if (waiter.runId === runId && waiter.seq > frontier) frontier = waiter.seq;
+    }
+    return { run, started, history, frontier };
+  }
+
+  /**
+   * {@link StateStore.settleTurn} composed from this store's own overridable steps — the outcome
+   * ({@link updateRunIf}), then the release, then the read-back — so a test subclass that holds or
+   * fails one of them stages the same races as against the separate calls.
+   */
+  private async settleTurnFallback(
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle> {
+    const applied = await this.updateRunIf(runId, expectedStatuses, patch);
+    if (!applied) return { applied: false, released: false, settledSeqs: [] };
+    const inserted: number[] = [];
+    for (const cp of opts.insert ?? []) {
+      if (await this.insertIfAbsentFallback(cp)) inserted.push(cp.seq);
+    }
+    let released = true;
+    if (opts.release === 'always') await this.releaseRunLock(runId, owner);
+    else released = await this.releaseRunLockUnlessWakeRequested(runId, owner);
+    const settledSeqs: number[] = [];
+    for (const seq of new Set(opts.waitSeqs ?? [])) {
+      const status = this.checkpoints.get(this.key(runId, seq))?.status;
+      if (status === 'completed' || status === 'failed') settledSeqs.push(seq);
+    }
+    const woken = this.runs.get(runId)?.wakeRequestedAt !== undefined;
+    const probe = opts.waiterProbe;
+    const waiters = probe
+      ? {
+          token: this.signalWaiters.has(probe.token),
+          prefix: [...this.signalWaiters.keys()].some((t) => t.startsWith(probe.prefix)),
+        }
+      : undefined;
+    return {
+      applied: true,
+      released,
+      settledSeqs,
+      woken,
+      ...(waiters ? { waiters } : {}),
+      ...(opts.insert ? { inserted } : {}),
+    };
   }
 
   private async settleResultsFallback(
@@ -445,11 +573,12 @@ export class InMemoryStateStore implements StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ): Promise<boolean> {
     const row = this.checkpoints.get(this.key(runId, seq));
     if (row?.status !== 'pending' || row.wakeAt !== expectedWakeAt) return false;
-    row.wakeAt = wakeAt;
+    if (wakeAt === undefined) delete row.wakeAt;
+    else row.wakeAt = wakeAt;
     return true;
   }
 

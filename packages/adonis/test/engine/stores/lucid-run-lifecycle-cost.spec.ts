@@ -37,7 +37,7 @@ const run = (id: string, over: Partial<WorkflowRun> = {}): WorkflowRun => ({
   ...over,
 });
 
-describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
+describe.each(dbBackends({ mysql: true }))('on $name', ({ name, makeStoreDb }) => {
   async function store() {
     const db = await makeStoreDb();
     const s = new LucidStateStore(db);
@@ -48,13 +48,30 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
     return { db, s };
   }
 
-  it('creates a run without search attributes in two statements and no transaction', async () => {
+  it('creates a run without search attributes in two statements (one on Postgres) and no transaction', async () => {
     const { db, s } = await store();
     try {
       const sql = await statements(db, () => s.createRun(run('r1')));
       expect(opensTransaction(sql)).toBe(false);
-      expect(sql).toHaveLength(2);
+      expect(sql).toHaveLength(name === 'postgres' ? 1 : 2);
       expect((await s.getRun('r1'))?.status).toBe('pending');
+    } finally {
+      await db.manager.closeAll();
+    }
+  });
+
+  it("clears a deleted run's leftover attribute rows, and keeps an existing run's", async () => {
+    const { db, s } = await store();
+    try {
+      // A run with attributes, then its run row removed on its own: its attribute rows are left.
+      await s.createRun(run('r1', { searchAttributes: { region: 'eu' } }));
+      await db.from('durable_workflow_runs').where('id', 'r1').delete();
+      await s.createRun(run('r1'));
+      expect(await db.from('durable_run_attributes').where('run_id', 'r1')).toHaveLength(0);
+      // A create that loses to an existing run leaves that run's attribute rows alone.
+      await s.createRun(run('r2', { searchAttributes: { region: 'us' } }));
+      await expect(s.createRun(run('r2'))).rejects.toThrow();
+      expect(await db.from('durable_run_attributes').where('run_id', 'r2')).toHaveLength(1);
     } finally {
       await db.manager.closeAll();
     }
@@ -111,15 +128,36 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
     }
   });
 
-  it('a terminal settle still runs in a transaction', async () => {
+  it('a terminal settle of a run holding a singleton slot runs in a transaction', async () => {
     const { db, s } = await store();
     try {
-      await s.createRun(run('r1', { status: 'running' }));
+      await s.createRun(
+        run('r1', { status: 'running', tags: ['durable:singleton:admitted', 'mine'] }),
+      );
       const sql = await statements(db, () =>
         s.updateRun('r1', { status: 'completed', output: 1, updatedAt: at }),
       );
       expect(opensTransaction(sql)).toBe(true);
-      expect((await s.getRun('r1'))?.status).toBe('completed');
+      const settled = await s.getRun('r1');
+      expect(settled?.status).toBe('completed');
+      expect(settled?.tags).toEqual(['mine']);
+    } finally {
+      await db.manager.closeAll();
+    }
+  });
+
+  it('a terminal settle of a run holding no slot is one statement', async () => {
+    const { db, s } = await store();
+    try {
+      await s.createRun(run('r1', { status: 'running', tags: ['mine'] }));
+      const sql = await statements(db, () =>
+        s.updateRun('r1', { status: 'completed', output: 1, updatedAt: at }),
+      );
+      expect(sql).toHaveLength(1);
+      expect(opensTransaction(sql)).toBe(false);
+      const settled = await s.getRun('r1');
+      expect(settled?.status).toBe('completed');
+      expect(settled?.tags).toEqual(['mine']);
     } finally {
       await db.manager.closeAll();
     }

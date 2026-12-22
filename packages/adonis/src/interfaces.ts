@@ -275,6 +275,8 @@ export interface StepResultSettlement {
 export interface SettledStepResult {
   checkpoint: StepCheckpoint;
   run: Pick<WorkflowRun, 'status' | 'wakeAt'>;
+  /** The run as leased by the same call, when it was given a {@link SettleLease} and took it. */
+  leased?: WorkflowRun | undefined;
 }
 
 /**
@@ -444,6 +446,111 @@ export interface BufferedSignalRow {
   payload: unknown;
 }
 
+/**
+ * A push channel between engine instances for "there is work": a run another process should pick up
+ * now instead of on its next poll. Every message is a HINT, never the source of truth: a lost message
+ * costs latency until the poll (the correctness backstop) finds the work, and a duplicate costs one
+ * idle tick, since every pickup is arbitrated by the run's lease. The bundled one runs over Postgres
+ * `LISTEN/NOTIFY` (`LucidStateStore.createWakeBus`); the Redis control plane's `enqueued` message
+ * plays the same role where a control plane is configured.
+ */
+export interface WakeBus {
+  /** Tell every subscribed instance (this one included) that `runId` has work. */
+  publish(runId: string): Promise<void>;
+  /**
+   * Be told of published work. `runId` is `undefined` after the channel (re)connected: messages
+   * published while it was down are lost, so the subscriber should look for work once.
+   */
+  subscribe(listener: (runId: string | undefined) => void): () => void;
+  /**
+   * Whether this process is told of published work. `false` for one that only publishes. Absent reads
+   * as `true`.
+   */
+  readonly listening?: boolean | undefined;
+  /** Start listening, in a process that only published so far (a worker loop starting). Idempotent. */
+  startListening?(): void;
+  /** Stop listening and release the channel's connection. */
+  close(): Promise<void>;
+}
+
+/** How {@link StateStore.settleTurn} lets go of the lease, and what it reads back. */
+export interface SettleTurnOptions {
+  /** `'always'` for a terminal outcome; `'unlessWakeRequested'` for a suspend (keeps the lease while
+   *  {@link WorkflowRun.wakeRequestedAt} is set). */
+  release: 'always' | 'unlessWakeRequested';
+  /** Checkpoint seqs to report back as settled (see {@link TurnSettle.settledSeqs}). */
+  waitSeqs?: readonly number[] | undefined;
+  /**
+   * Report, from the same write, whether a signal waiter exists on `token` and whether any exists
+   * whose token starts with `prefix` (see {@link TurnSettle.waiters}). Optional to honour.
+   */
+  waiterProbe?: { token: string; prefix: string } | undefined;
+  /**
+   * Dispatched steps' `pending` rows to write with the outcome, each only if its position has no row
+   * yet (see {@link TurnSettle.inserted}). Only passed to a store with
+   * {@link StateStore.foldsTurnWrites}.
+   */
+  insert?: readonly StepCheckpoint[] | undefined;
+}
+
+/** The outcome of {@link StateStore.settleTurn}. */
+export interface TurnSettle {
+  /** Whether the status guard matched and `patch` was written. */
+  applied: boolean;
+  /** The lease is no longer the caller's: `false` only while it still holds it because a wake asked
+   *  for another turn (or the store kept it). `false` when not `applied`. */
+  released: boolean;
+  /** The `waitSeqs` whose checkpoints are `completed` or `failed`, read after the release. */
+  settledSeqs: number[];
+  /**
+   * Whether the run carried a {@link WorkflowRun.wakeRequestedAt} when the outcome was written, when
+   * the store reads it back (`undefined`: not known). A run never asked for a wake has no wake
+   * reasons kept to clean up.
+   */
+  woken?: boolean | undefined;
+  /** {@link SettleTurnOptions.waiterProbe}'s answer, when the store read it (else `undefined`). */
+  waiters?: { token: boolean; prefix: boolean } | undefined;
+  /** The seqs of {@link SettleTurnOptions.insert} that were written. */
+  inserted?: number[] | undefined;
+}
+
+/** The lease {@link StateStore.settleResultsIfPending} may take on the run its results belong to. */
+export interface SettleLease {
+  owner: string;
+  leaseUntilMs: number;
+  nowMs: number;
+}
+
+/** What {@link StateStore.beginTurn} does besides taking the lease. */
+export interface BeginTurnOptions {
+  /**
+   * Flip a `pending` run to `running` (and stamp its `updatedAt` with `nowMs`) when its workflow is one
+   * of these, each given as {@link turnStartKey}`(workflow, version)`: the workflows the caller will
+   * run as soon as it holds the lease. A run of any other workflow keeps its status.
+   */
+  startWorkflows?: readonly string[] | undefined;
+  /** Read the run's history (and its frontier) after taking the lease. */
+  history?: boolean | undefined;
+  /** Statuses whose runs are neither leased nor returned (e.g. the terminal ones). */
+  skipStatuses?: readonly RunStatus[] | undefined;
+}
+
+/** How {@link BeginTurnOptions.startWorkflows} names a workflow version. */
+export function turnStartKey(workflow: string, version: string): string {
+  return `${workflow}\u001f${version}`;
+}
+
+/** A turn begun by {@link StateStore.beginTurn}: the leased run as it reads after the call. */
+export interface TurnStart {
+  run: WorkflowRun;
+  /** This call flipped the run from `pending` to `running` (`run.status` reads `running`). */
+  started: boolean;
+  /** The run's checkpoints, `input` left out of `completed` ones, when `history` was asked for. */
+  history?: StepCheckpoint[] | undefined;
+  /** The highest checkpoint or signal-waiter seq of the run, `-1` for none; with `history`. */
+  frontier?: number | undefined;
+}
+
 export interface StateStore {
   /**
    * Provision the tables/collections this store needs, idempotently. Called on boot when the
@@ -589,7 +696,7 @@ export interface StateStore {
    */
   saveCheckpointsIfPending?(checkpoints: StepCheckpoint[]): Promise<boolean[]>;
   /**
-   * Renew a dispatched step's lease: set the checkpoint's `wakeAt` to `wakeAt`, but only while the row
+   * Renew (or, with `undefined`, clear) a dispatched step's lease: set the checkpoint's `wakeAt` to `wakeAt`, but only while the row
    * at `(runId, seq)` is still `pending` AND its `wakeAt` still equals `expectedWakeAt` (`undefined`
    * = absent); every other column stays as stored. Resolves whether it wrote. The engine renews a
    * step's lease from a worker heartbeat with a read followed by this write, and in between another
@@ -604,7 +711,7 @@ export interface StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ): Promise<boolean>;
   /**
    * Settle step results onto their checkpoints: per entry and in input order, while the row at
@@ -638,7 +745,22 @@ export interface StateStore {
    *
    * Optional: a store that omits it gets the reads followed by {@link settleCheckpointsIfPending}.
    */
-  settleResultsIfPending?(results: StepResultSettlement[]): Promise<(SettledStepResult | null)[]>;
+  settleResultsIfPending?(
+    results: StepResultSettlement[],
+    opts?: { lease?: SettleLease | undefined },
+  ): Promise<(SettledStepResult | null)[]>;
+  /**
+   * The store writes a dispatched step's two boundaries together: {@link settleTurn} honours
+   * {@link SettleTurnOptions.insert} (the next step's `pending` row, with the suspend that waits on
+   * it), and {@link settleResultsIfPending} honours `opts.lease`: having settled a result, take the
+   * lease of its run when the run is `suspended` and unleased, in the same atomic step. `opts.lease`
+   * comes with results of ONE run. That halves the commits of a dispatched step. Needs
+   * {@link settleTurn}, {@link insertCheckpointIfAbsent} and a {@link renewCheckpointLease} that
+   * clears the deadline when given `undefined`.
+   *
+   * Optional: with it absent the engine writes the row, and takes the lease, on their own.
+   */
+  readonly foldsTurnWrites?: boolean | undefined;
   /**
    * Write `checkpoint` only if the run has no checkpoint at its `seq` yet; resolves whether it wrote.
    * The engine writes a step it dispatches for the first time through it, instead of reading the
@@ -785,6 +907,47 @@ export interface StateStore {
    * turn instead. Optional: without it the engine releases, then reads the run back.
    */
   releaseRunLockUnlessWakeRequested?(runId: string, owner: string): Promise<boolean>;
+
+  /**
+   * A turn's end in one step where the store can: {@link updateRunIf} with `patch`, and, when it
+   * applies, the release of `owner`'s lease (`release: 'always'` for a terminal outcome, as
+   * {@link releaseRunLock} with an owner; `'unlessWakeRequested'` for a suspend, as
+   * {@link releaseRunLockUnlessWakeRequested}), decided on the row the write locks; then which of
+   * `waitSeqs` are `completed`/`failed`, read after the release. A terminal outcome drops the singleton
+   * admission markers from the run's tags as {@link updateRunIf} does. `woken` and `waiters` are
+   * optional answers (see {@link TurnSettle}); a store that does not read them leaves them out and the
+   * engine looks the waiters up itself.
+   *
+   * Must behave exactly as those separate calls would (the bundled Lucid store does it in one
+   * statement on Postgres and SQLite, two on MySQL). Optional: without it the engine makes the
+   * separate calls, as before.
+   */
+  settleTurn?(
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ): Promise<TurnSettle>;
+
+  /**
+   * A turn's start in one step where the store can: take the lease (as {@link tryLockRun}), flip a
+   * `pending` run of one of `opts.startWorkflows` to `running`, and read the run, plus, with
+   * `opts.history`, its checkpoints in seq order (`input` left out of completed ones) and the history
+   * frontier (the highest checkpoint or signal-waiter seq, `-1` for none). Everything returned is read
+   * after the lease is taken. Resolves `null`, writing nothing, when the lease is not taken (held, a
+   * status in `opts.skipStatuses`, no run, outside the store's scope).
+   *
+   * Optional: without it the engine takes the lease, starts the run and reads its history with the
+   * separate calls, as before.
+   */
+  beginTurn?(
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ): Promise<TurnStart | null>;
 
   /**
    * Extend a run's lease to `leaseUntilMs`, but ONLY if `owner` still holds it — so a live worker

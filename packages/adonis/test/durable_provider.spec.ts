@@ -233,6 +233,19 @@ describe('DurableProvider', () => {
     expect((engine as unknown as { timerBatchSize: number }).timerBatchSize).toBe(50);
   });
 
+  it('forwards timerWakeHorizonMs to the engine, and keeps the default without it', async () => {
+    const off = fakeApp({ timerWakeHorizonMs: 0 });
+    new DurableProvider(off.app).register();
+    expect((await off.resolve()) as unknown as { timerWakeHorizonMs: number }).toMatchObject({
+      timerWakeHorizonMs: 0,
+    });
+    const dflt = fakeApp({});
+    new DurableProvider(dflt.app).register();
+    expect((await dflt.resolve()) as unknown as { timerWakeHorizonMs: number }).toMatchObject({
+      timerWakeHorizonMs: 5 * 60_000,
+    });
+  });
+
   it('forwards reconcileMs and blockedPollMs to the engine', async () => {
     const { app, resolve } = fakeApp({ reconcileMs: 60_000, blockedPollMs: 250 });
     new DurableProvider(app).register();
@@ -332,6 +345,39 @@ describe('DurableProvider', () => {
     await engine.waitForRun('track-off');
     // Only the settled write — the extra in-flight `running` checkpoint is skipped.
     expect(store.statusesFor('a')).toEqual(['completed']);
+  });
+
+  it('builds no wake bus by default (wakeups: poll), and one with wakeups: push', async () => {
+    class BusStore extends InMemoryStateStore {
+      asked: Array<{ listen?: boolean } | undefined> = [];
+      closed = 0;
+      createWakeBus(o?: { listen?: boolean; onError?: unknown; onConnect?: unknown }) {
+        this.asked.push(o);
+        return {
+          publish: async () => undefined,
+          subscribe: () => () => undefined,
+          close: async () => {
+            this.closed += 1;
+          },
+        };
+      }
+    }
+    const poll = new BusStore();
+    const a = fakeApp({ store: 'bus', stores: { bus: async () => poll } });
+    new DurableProvider(a.app).register();
+    expect((await a.resolve()).pushWakeups).toBe(false);
+    expect(poll.asked).toEqual([]);
+
+    const push = new BusStore();
+    const b = fakeApp({ store: 'bus', stores: { bus: async () => push }, wakeups: 'push' });
+    const provider = new DurableProvider(b.app);
+    provider.register();
+    expect((await b.resolve()).pushWakeups).toBe(true);
+    expect(push.asked).toEqual([
+      { listen: true, onError: expect.any(Function), onConnect: expect.any(Function) },
+    ]);
+    await provider.shutdown();
+    expect(push.closed).toBe(1);
   });
 
   it('keeps the `running` checkpoint write when trackStepStart is omitted (default on)', async () => {

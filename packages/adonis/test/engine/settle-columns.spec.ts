@@ -33,6 +33,7 @@ describe.each(dbBackends({ mysql: true }))('on $name', ({ makeStoreDb }) => {
     engine.register('chat', '1', async (ctx) => ctx.step(STEP, { prompt: PROMPT }));
     await startRun(engine, 'chat', {}, 'r1');
     const task = transport.dispatched[0] as RemoteTask;
+    await until(async () => (await store.getRun('r1'))?.status === 'suspended');
 
     sql.reset();
     await transport.result?.(ok(task));

@@ -22,7 +22,23 @@ await ctx.localStep('refine', () => refine(topic))
 
 The first time this line runs, the engine computes the absolute wake time, records it as a `sleep`-kind checkpoint (`kind: 'sleep', wakeAt`), and suspends the run — the run becomes `suspended` and **no compute is consumed** while it waits.
 
-What wakes it: a poller (the [`durable:work`](/docs/durable/cli) loop, or the embedded worker, via `engine.resumeDueTimers()` on every tick — default every second, `--interval`) resumes runs whose stored wake time has passed. There is no `setTimeout` held in memory per sleep, so a restart loses nothing. On resume, the steps before the sleep replay from their checkpoints.
+What wakes it: a poller (the [`durable:work`](/docs/durable/cli) loop, or the embedded worker, via `engine.resumeDueTimers()` on every tick — default every second, `--interval`) resumes runs whose stored wake time has passed. The wake time lives in the store, so a restart loses nothing. On resume, the steps before the sleep replay from their checkpoints.
+
+### In-process timer wakes
+
+On top of the poll, the instance whose turn suspended on a timer arms an in-process wake for it when the timer is due within [`timerWakeHorizonMs`](/docs/durable/api-reference#durableconfig) (default 5 minutes). The run then resumes on that instance when the timer is due, instead of on the next poll. With the real worker loop, a sleep's wake latency went from about 1 s (the poll) to 3–21 ms depending on the dialect (see [Performance](/docs/durable/performance)).
+
+- **A hint, not the source of truth.** The stored wake time still drives the poll, on every instance. If the process restarts, drains or dies, the poll resumes the run as before. The run lease arbitrates, so a timer and a poll that reach the same run never both run its turn.
+- **With a run queue** (a transport whose [run queue](/docs/durable/reliability/multi-instance#where-a-run-executes) delivers runs to consuming instances), the timer enqueues the wake instead of resuming the run in place.
+- **Not armed under a custom engine `clock`** (tests driving fake time): the stored wake time and the poll keep full control.
+- **Disarmed** by `drain()` and by the run's terminal write. Timers are unref'd, so they never keep a process alive.
+- **Off with `timerWakeHorizonMs: 0`.** Longer sleeps (past the horizon) are always left to the poll.
+
+```ts title="config/durable.ts"
+export default defineConfig({
+  timerWakeHorizonMs: 0, // turn in-process timer wakes off (default 300_000)
+})
+```
 
 **Replay:** on any re-run, the engine reads the recorded checkpoint first. If the clock has passed the recorded `wakeAt` it returns immediately (the sleep is done); otherwise it re-suspends on the *same* `wakeAt`. The wake time is fixed by the first run's checkpoint, not recomputed on replay — so a clock change or a redeploy can't shift an already-scheduled timer.
 

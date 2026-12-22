@@ -159,6 +159,20 @@ export interface CtxHost {
    */
   readonly replay?: Map<number, StepCheckpoint> | undefined;
   /**
+   * `true` when {@link replay} holds EVERY checkpoint the run had when this execution took its lease
+   * (the engine's turn snapshot, plus what the execution wrote since). Then a `localStep` position
+   * absent from it has no checkpoint: only the run's own execution writes a local step's position
+   * (a signal, a child or a step result lands at the position of the primitive waiting for it), and
+   * the lease keeps any other execution out. A fresh local step then skips its store read.
+   */
+  readonly replayComplete?: boolean | undefined;
+  /**
+   * The run's history frontier (see {@link HistoryFrontier}): no checkpoint can exist past it, so a
+   * primitive at a position past it reads nothing from the store. Undefined ⇒ every position absent
+   * from {@link replay} is read from the store.
+   */
+  readonly frontier?: HistoryFrontier | undefined;
+  /**
    * The sticky continuation this ctx's body runs in, if any (see `sticky-continuation.ts`): every
    * primitive reports to it when it starts and settles, and a primitive started while the body is
    * detached (between turns) is refused before it does anything.
@@ -232,6 +246,26 @@ export interface CtxHost {
   interceptStep?<T>(invocation: StepInvocation, body: () => Promise<T>): Promise<T>;
 }
 
+/**
+ * The highest position of a run anything can have been written at: every checkpoint and every signal
+ * waiter is written at a position a primitive of the run claimed, and something another process
+ * writes for a run (a signal, a child's completion, a step result) lands at a position a primitive is
+ * waiting on (a signal's or child's wait, a timer). Those all sit at or below the frontier, so a
+ * position past it has no checkpoint, and reading it costs nothing. A read past the frontier raises
+ * it to that position, so a later read at or below it still goes to the store. Valid only for the
+ * turn that holds the run's lease and whose snapshot was taken under that lease: it is built by the
+ * engine from {@link StateStore.beginTurn}'s `frontier`.
+ */
+export class HistoryFrontier {
+  constructor(public seq: number) {}
+  /** Whether `seq` is past the frontier (no checkpoint can exist there); raises the frontier to it. */
+  claim(seq: number): boolean {
+    if (seq <= this.seq) return false;
+    this.seq = seq;
+    return true;
+  }
+}
+
 /** The per-run logical position counter. `rewind()` gives a position back (see `ctx.patched`). */
 class Position {
   private seq = -1;
@@ -267,7 +301,7 @@ export function createWorkflowCtx(
   compensations: Compensation[],
   workflow = '',
 ): InternalWorkflowCtx {
-  const { store, replay } = host;
+  const { store, replay, frontier } = host;
   const pos = new Position();
   // This ctx's identity in the ambient step scope (see `runInStepScope`): lets a primitive tell "I am
   // being called from inside one of MY step bodies" apart from another run's body executing inline.
@@ -277,9 +311,10 @@ export function createWorkflowCtx(
   // otherwise from the live store. Absence in the snapshot means "written after the snapshot" (the
   // signal/timer/child this resume wakes on, or nothing yet) — those MUST hit the store. Identical
   // behaviour to a raw `store.getCheckpoint`, just memoized for the completed prefix.
-  const readCheckpoint = (seq: number): Promise<StepCheckpoint | null> | StepCheckpoint => {
+  const readCheckpoint = (seq: number): Promise<StepCheckpoint | null> | StepCheckpoint | null => {
     const hit = replay?.get(seq);
     if (hit !== undefined) return hit;
+    if (frontier?.claim(seq)) return null;
     return store.getCheckpoint(runId, seq);
   };
 
@@ -300,7 +335,15 @@ export function createWorkflowCtx(
     options?: StepOptions,
   ): Promise<T> => {
     const current = pos.next();
-    const existing = await readCheckpoint(current);
+    // A complete snapshot answers for a local step's position, present or not (see `replayComplete`).
+    let existing: StepCheckpoint | null;
+    if (host.replayComplete) {
+      existing = replay?.get(current) ?? null;
+      // The position is this step's: past the frontier, raise it (see HistoryFrontier).
+      if (existing === null) frontier?.claim(current);
+    } else {
+      existing = await readCheckpoint(current);
+    }
     if (existing && existing.name !== name) {
       throw new NonDeterminismError(runId, current, name, existing.name);
     }

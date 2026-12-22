@@ -64,6 +64,7 @@ import {
   StoreRunGateway,
   type Transport,
   type TransportContext,
+  type WakeBus,
   WorkflowEngine,
   type WorkflowEngineDeps,
   type WorkflowMeta,
@@ -87,6 +88,7 @@ import { enableRunTraceScope } from '../src/run-trace.js';
 import { resolveSchedules, type ScheduledWorkflow } from '../src/scheduler.js';
 import { setBootedApp } from '../src/services/booted_app.js';
 import { describeStackUse, durableStackUses } from '../src/stack.js';
+import { wakeBusLogHooks } from '../src/stores/lucid-wake-bus.js';
 import { registerControlPlaneWatcher } from '../src/telescope/watcher.js';
 import { contextEngineTenancy, tenancyEnabled } from '../src/tenancy.js';
 import {
@@ -154,6 +156,8 @@ interface PreparedResources {
   pooledNamed: Array<{ id: string; transport: Transport }>;
   pooledTransportList: PreparedTransport[];
   controlPlane: PreparedControlPlane | null;
+  /** The push-wakeup channel's listening connection (`wakeups: 'push'`). */
+  wakeBus: WakeBus | null;
   admission: AdmissionBackend | null;
   queues: QueueConfig[];
   bootBuilt: string[];
@@ -487,6 +491,7 @@ export default class DurableProvider {
     ) {
       await resources.controlPlane.close?.().catch(() => undefined);
     }
+    await resources.wakeBus?.close().catch(() => undefined);
     const admission = resources.admission as
       | (AdmissionBackend & { close?: () => Promise<void> | void })
       | null;
@@ -550,6 +555,7 @@ export default class DurableProvider {
         pooledNamed,
         pooledTransportList: pooledList,
         controlPlane: null,
+        wakeBus: null,
         admission: null,
         queues: [...(config.queues ?? [])],
         bootBuilt,
@@ -588,6 +594,26 @@ export default class DurableProvider {
       if (oneOff && config.consumers !== 'always') controlPlane?.deferSubscriptions?.();
       prepared.controlPlane = controlPlane;
       prepared.admission = await this.#resolveAdmission(config, ctx);
+      // Push wakeups, opt-in (`wakeups: 'push'`): without a control plane (whose `enqueued` message
+      // already does it), a Postgres store carries "there is work" between instances over
+      // LISTEN/NOTIFY. A one-off process only publishes. Hints only: the poll stays the backstop.
+      const wakeStore = store as StateStore & {
+        createWakeBus?: (o?: {
+          listen?: boolean;
+          onError?: (error: unknown) => void;
+          onConnect?: () => void;
+        }) => WakeBus | undefined;
+      };
+      if (config.wakeups === 'push' && !controlPlane && wakeStore.createWakeBus) {
+        const listen = !(oneOff && config.consumers !== 'always');
+        prepared.wakeBus =
+          wakeStore.createWakeBus({
+            listen,
+            // A listener outage is logged once, and its recovery once: the poll covers the gap. (A
+            // process that only publishes starts listening when a worker loop starts in it.)
+            ...wakeBusLogHooks(await this.#resolveLogger()),
+          }) ?? null;
+      }
       return prepared;
     } catch (error) {
       if (resources) await this.#closeResources(resources).catch(() => undefined);
@@ -612,7 +638,7 @@ export default class DurableProvider {
       | (() => string | undefined)
       | undefined;
     const namespace = config.namespace ?? (topology === 'standalone' ? 'default' : undefined);
-    const { store, transport, controlPlane, admission, onDemandTransports, pooledNamed } =
+    const { store, transport, controlPlane, wakeBus, admission, onDemandTransports, pooledNamed } =
       resources;
     return {
       store,
@@ -623,6 +649,7 @@ export default class DurableProvider {
         : { transport }),
       ...(onDemandTransports ? { onDemandTransports } : {}),
       ...(controlPlane ? { controlPlane } : {}),
+      ...(wakeBus ? { wakeBus } : {}),
       ...(config.leaseMs !== undefined ? { leaseMs: config.leaseMs } : {}),
       ...(config.instanceId ? { instanceId: config.instanceId } : {}),
       ...(namespace !== undefined ? { namespace } : {}),
@@ -698,6 +725,9 @@ export default class DurableProvider {
         : {}),
       ...(config.reconcileMs !== undefined ? { reconcileMs: config.reconcileMs } : {}),
       ...(config.blockedPollMs !== undefined ? { blockedPollMs: config.blockedPollMs } : {}),
+      ...(config.timerWakeHorizonMs !== undefined
+        ? { timerWakeHorizonMs: config.timerWakeHorizonMs }
+        : {}),
       ...(config.runDispatcher
         ? { runDispatcher: config.runDispatcher }
         : topology === 'control-plane' || config.drive === false

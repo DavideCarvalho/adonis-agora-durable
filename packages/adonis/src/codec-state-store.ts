@@ -1,4 +1,5 @@
 import type {
+  BeginTurnOptions,
   BufferedSignalRow,
   CheckpointQuery,
   CheckpointStat,
@@ -13,11 +14,16 @@ import type {
   ScheduleQuery,
   ScheduleRecord,
   SettledStepResult,
+  SettleLease,
+  SettleTurnOptions,
   SignalWaiter,
   StateStore,
   StepCheckpoint,
   StepResultSettlement,
   StepSettlement,
+  TurnSettle,
+  TurnStart,
+  WakeBus,
   WorkflowRun,
 } from './interfaces.js';
 import { scanRunValueFacets } from './run-value-facets.js';
@@ -96,6 +102,22 @@ export class CodecStateStore implements StateStore {
   readonly saveCheckpointIfPending?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   /** Forwarded verbatim — a lease carries no payload. Bound only when the inner store has it. */
   readonly releaseRunLockUnlessWakeRequested?: (runId: string, owner: string) => Promise<boolean>;
+  /** Encodes the patch like {@link updateRunIf}, and the steps like {@link saveCheckpoint}. Bound only when the inner store has it. */
+  readonly settleTurn?: (
+    runId: string,
+    owner: string,
+    expectedStatuses: RunStatus[],
+    patch: Partial<WorkflowRun>,
+    opts: SettleTurnOptions,
+  ) => Promise<TurnSettle>;
+  /** Decodes the run and its history like {@link getRun}. Bound only when the inner store has it. */
+  readonly beginTurn?: (
+    runId: string,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+    opts?: BeginTurnOptions,
+  ) => Promise<TurnStart | null>;
   /** Encodes each checkpoint like {@link saveCheckpoint}. Bound only when the inner store has it. */
   readonly saveCheckpointsIfPending?: (checkpoints: StepCheckpoint[]) => Promise<boolean[]>;
   /** Forwarded verbatim — a lease deadline carries no payload. Bound only when the inner store has
@@ -104,7 +126,7 @@ export class CodecStateStore implements StateStore {
     runId: string,
     seq: number,
     expectedWakeAt: number | undefined,
-    wakeAt: number,
+    wakeAt: number | undefined,
   ) => Promise<boolean>;
   /** Encodes each settlement's `output` (and `events`/`error` under `extended` coverage) like
    *  {@link saveCheckpoint}. Bound only when the inner store has it. */
@@ -113,7 +135,12 @@ export class CodecStateStore implements StateStore {
    *  back. Bound only when the inner store has it. */
   readonly settleResultsIfPending?: (
     results: StepResultSettlement[],
+    opts?: { lease?: SettleLease | undefined },
   ) => Promise<(SettledStepResult | null)[]>;
+  /** The inner store's: a wake names a run, it carries no payload. Bound only when it has one. */
+  readonly createWakeBus?: (options?: object) => WakeBus | undefined;
+  /** The inner store's. */
+  readonly foldsTurnWrites?: boolean | undefined;
   /** Encodes like {@link saveCheckpoint}. Bound only when the inner store has it. */
   readonly insertCheckpointIfAbsent?: (checkpoint: StepCheckpoint) => Promise<boolean>;
   /** Passed through (no payloads). Bound only when the inner store has it. */
@@ -231,6 +258,30 @@ export class CodecStateStore implements StateStore {
       this.releaseRunLockUnlessWakeRequested = (runId, owner) =>
         releaseUnlessWake.call(inner, runId, owner);
     }
+    const settleTurn = inner.settleTurn;
+    if (settleTurn) {
+      this.settleTurn = (runId, owner, expectedStatuses, patch, opts) =>
+        settleTurn.call(
+          inner,
+          runId,
+          owner,
+          expectedStatuses,
+          this.encRunPatch(patch),
+          opts.insert ? { ...opts, insert: opts.insert.map((cp) => this.encCp(cp)) } : opts,
+        );
+    }
+    const beginTurn = inner.beginTurn;
+    if (beginTurn) {
+      this.beginTurn = async (runId, owner, leaseUntilMs, nowMs, opts) => {
+        const turn = await beginTurn.call(inner, runId, owner, leaseUntilMs, nowMs, opts);
+        if (!turn) return null;
+        return {
+          ...turn,
+          run: this.decRun(turn.run) as WorkflowRun,
+          ...(turn.history ? { history: turn.history.map((cp) => this.decCp(cp)) } : {}),
+        };
+      };
+    }
     const saveIfPending = inner.saveCheckpointIfPending;
     if (saveIfPending) {
       this.saveCheckpointIfPending = (cp) => saveIfPending.call(inner, this.encCp(cp));
@@ -258,16 +309,27 @@ export class CodecStateStore implements StateStore {
     }
     const settleResults = inner.settleResultsIfPending;
     if (settleResults) {
-      this.settleResultsIfPending = async (results) =>
+      this.settleResultsIfPending = async (results, opts) =>
         (
           await settleResults.call(
             inner,
             results.map((r) => this.encSettlement(r)),
+            opts,
           )
         ).map((settled) =>
-          settled ? { ...settled, checkpoint: this.decCp(settled.checkpoint) } : null,
+          settled
+            ? {
+                ...settled,
+                checkpoint: this.decCp(settled.checkpoint),
+                ...(settled.leased ? { leased: this.decRun(settled.leased) as WorkflowRun } : {}),
+              }
+            : null,
         );
     }
+    this.foldsTurnWrites = inner.foldsTurnWrites;
+    const wakeBus = (inner as { createWakeBus?: (options?: object) => WakeBus | undefined })
+      .createWakeBus;
+    if (wakeBus) this.createWakeBus = (options) => wakeBus.call(inner, options);
     const insertIfAbsent = inner.insertCheckpointIfAbsent;
     if (insertIfAbsent) {
       this.insertCheckpointIfAbsent = (cp) => insertIfAbsent.call(inner, this.encCp(cp));
@@ -474,10 +536,13 @@ export class CodecStateStore implements StateStore {
     expectedStatuses: RunStatus[],
     patch: Partial<WorkflowRun>,
   ): Promise<boolean> {
+    return this.inner.updateRunIf(runId, expectedStatuses, this.encRunPatch(patch));
+  }
+  private encRunPatch(patch: Partial<WorkflowRun>): Partial<WorkflowRun> {
     const next = { ...patch };
     if ('input' in patch) next.input = this.enc(patch.input);
     if ('output' in patch) next.output = this.enc(patch.output);
-    return this.inner.updateRunIf(runId, expectedStatuses, next);
+    return next;
   }
   async getRun(runId: string): Promise<WorkflowRun | null> {
     return this.decRun(await this.inner.getRun(runId));
