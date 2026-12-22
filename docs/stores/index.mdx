@@ -88,6 +88,12 @@ The Lucid driver implements every optional member in the table. `updateRunIf` is
 
 ### Optional turn methods: `beginTurn` / `settleTurn`
 
+A store that can write a dispatched step together with the turn around it sets `foldsTurnWrites: true`.
+`settleTurn` then takes `opts.insert` (steps to insert with the suspend, reported in `inserted`),
+`settleResultsIfPending` takes `opts.lease` (the lease to take with the settle, returned as `leased`), and
+`renewCheckpointLease` clears the deadline when given `undefined`. Without it the engine makes the writes
+separately.
+
 From the next 1.x minor, two optional members let a store start and end a turn in one round trip each. The rows for [`settleTurn`](#the-interface) and [`beginTurn`](#the-interface) in the table above give their full contract. In short:
 
 - **`beginTurn(runId, owner, leaseUntilMs, nowMs, opts)`** takes the lease exactly as `tryLockRun` does and returns the run as read once leased (`{ run, started }`), or `null` without writing when the lease is not taken. With `opts.startWorkflows` (keys built by the exported `turnStartKey(workflow, version)`) it also flips a `pending` run of a listed workflow to `running` (`started: true`). With `opts.history` it also returns the run's checkpoints as `listCheckpointsForReplay` reads them, and the history frontier (the highest checkpoint or waiter seq). A run in one of `opts.skipStatuses` is neither leased nor returned.

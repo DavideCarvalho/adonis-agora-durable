@@ -42,6 +42,24 @@ Fewer statements per workflow (empty workflow / 10 local steps):
 
 MySQL has no `RETURNING`, so a few writes stay two statements there. SQLite runs in process, so its statements cost CPU in the engine's own process rather than round trips. See [The per-step statements](/docs/durable/stores/lucid#the-per-step-statements).
 
+## Grouped step writes
+
+A dispatched step used to cost four commits. It now costs two: its row is written with the suspend that
+waits on it, and its result with the lease of the next turn. Under load, those writes are also grouped
+across runs, so many runs share a commit.
+
+| Dispatched steps on BullMQ, before → after | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| Workflows/s (5 steps each, 32 at once) | 84 → 230 | 44 → 107 | 160 → 205 |
+| Time per step, one at a time | 9.6 → 9.3 ms | 19.9 → 15.1 ms | 4.8 → 4.2 ms |
+| Engine CPU per workflow, under load | 6.8 → 3.2 ms | 12.9 → 6.9 ms | 5.0 → 3.6 ms |
+| SQL statements per step, under load | 4.6 → 0.7 | 8.7 → 6.7 | 5.4 → 7.6 |
+
+"Before" is this same release without the grouping. Medians of 3 to 6 interleaved rounds on a busy
+machine, so read the times as ratios. SQLite's count goes up because it includes the `BEGIN`/`COMMIT`
+around each group. Tables that miss a column added in a later release keep the separate writes: run the
+[schema update](/docs/durable/stores/lucid) to get the gain.
+
 ## Wake latency and idle cost
 
 With a real worker loop (1 s tick):

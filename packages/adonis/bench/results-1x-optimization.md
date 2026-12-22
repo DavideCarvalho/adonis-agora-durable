@@ -454,3 +454,16 @@ database, Redis and queues, and a rollback needs nothing.
 8. **Opt-in only:** `wakeups: 'push'` (an extra Postgres connection per process, NOTIFY traffic, a
    30 s worker idle cap) and `trackStepStart: { afterMs }` (no `running` marker for a step shorter
    than `afterMs`).
+9. **A dispatched step is sent after its run parks**, with its row in the suspend's commit. A crash in
+   between is recovered one lease later by any instance on this version; a 1.7 instance leaves it to one.
+
+## Grouped step writes
+
+`bench/dispatched-steps.mjs` on BullMQ, 1 engine, 4 workers, 2b84f058 against this change.
+
+| Dispatched steps on BullMQ, before → after | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| Workflows/s (5 steps each, 32 at once) | 84 → 230 | 44 → 107 | 160 → 205 |
+| Time per step, one at a time | 9.6 → 9.3 ms | 19.9 → 15.1 ms | 4.8 → 4.2 ms |
+| Engine CPU per workflow, under load | 6.8 → 3.2 ms | 12.9 → 6.9 ms | 5.0 → 3.6 ms |
+| SQL statements per step, under load | 4.6 → 0.7 | 8.7 → 6.7 | 5.4 → 7.6 |

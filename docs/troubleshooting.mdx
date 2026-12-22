@@ -338,6 +338,7 @@ The next 1.x minor makes the engine cheaper per workflow on every dialect (see [
 - **A sub-second dispatched step without `timeoutMs` sends no pickup heartbeat** on the `bullmq` and `queue` transports: no `lastHeartbeatAt` stamp at pickup and no pickup `step.heartbeat` event. See [Retries](/docs/durable/reliability/retries).
 - **`db` transport:** a worker runs a task whose claim is younger than half of `leaseMs` without re-stamping it first.
 - **`bullmq` transport:** the worker registry read behind each dispatch's capability check is reused for up to 250 ms, so an entry that expires in that window can stay listed that much longer.
+- **A dispatched step is sent right after its run is parked, not before.** Its row and the suspend are one commit. If the process dies between that commit and the send, another instance sends the step one lease later (30 seconds by default). For that, a run waiting on a step shows a `wakeAt` at most one lease away, and wakes once if the step takes longer.
 - **Custom stores:** two optional methods, [`beginTurn` / `settleTurn`](/docs/durable/stores#optional-turn-methods-beginturn--settleturn), are available. A store without them works as before.
 - **New opt-ins:** [`wakeups: 'push'`](/docs/durable/stores/lucid#push-wakeups-postgres-listennotify) (Postgres) and [`trackStepStart: { afterMs }`](/docs/durable/concepts/workflows-and-steps#in-flight-visibility).
 
