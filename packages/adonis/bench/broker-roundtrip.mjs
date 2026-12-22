@@ -55,7 +55,16 @@ if (process.argv[3] === '--worker') {
     const n = seq++;
     const done = new Promise((r) => waiting.set(n, r));
     return t
-      .dispatch({ runId: 'r', seq: n, name: 'echo', stepId: `r:${n}`, group: 'echo', input: { n }, attempt: 1, replyTo: 'engine' })
+      .dispatch({
+        runId: 'r',
+        seq: n,
+        name: 'echo',
+        stepId: `r:${n}`,
+        group: 'echo',
+        input: { n },
+        attempt: 1,
+        replyTo: 'engine',
+      })
       .then(() => done);
   };
   for (let i = 0; i < 100; i += 1) await call();
