@@ -369,8 +369,9 @@ export default class DurableProvider {
         config.wakeups !== 'poll' && !controlPlane && wakeStore.createWakeBus
           ? wakeStore.createWakeBus({
               listen,
-              // A listener outage is logged once, and its recovery once: the poll covers the gap.
-              ...(listen ? wakeBusLogHooks(await this.#resolveLogger()) : {}),
+              // A listener outage is logged once, and its recovery once: the poll covers the gap. (A
+              // process that only publishes starts listening when a worker loop starts in it.)
+              ...wakeBusLogHooks(await this.#resolveLogger()),
             })
           : undefined;
       this.#wakeBus = wakeBus ?? null;

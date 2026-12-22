@@ -54,6 +54,28 @@ describe.skipIf(!url)('Postgres wake bus (LISTEN/NOTIFY)', () => {
     }
   });
 
+  it('listens from startListening() on, in a process that only published', async () => {
+    const db = await makeIsolatedPostgresDb(url as string);
+    const bus = createPgWakeBus(db, { schema: `wake_late_${process.pid}`, listen: false });
+    try {
+      const seen: Array<string | undefined> = [];
+      bus?.subscribe((runId) => seen.push(runId));
+      expect(bus?.listening).toBe(false);
+      await bus?.publish('missed');
+      await new Promise((r) => setTimeout(r, 100));
+      expect(seen).toEqual([]);
+      bus?.startListening?.();
+      bus?.startListening?.();
+      expect(bus?.listening).toBe(true);
+      await until(() => seen.includes(undefined));
+      await bus?.publish('r1');
+      await until(() => seen.includes('r1'));
+    } finally {
+      await bus?.close();
+      await db.manager.closeAll();
+    }
+  });
+
   it('is not built on another dialect', async () => {
     const { makeMemoryDb } = await import('../../../src/transports/db-helpers.js');
     const db = makeMemoryDb();

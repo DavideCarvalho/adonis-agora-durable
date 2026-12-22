@@ -1,8 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  DEFAULT_MAX_IDLE_INTERVAL_MS,
-  runWorkerLoop,
-} from '../../src/commands/worker.js';
+import { DEFAULT_MAX_IDLE_INTERVAL_MS, runWorkerLoop } from '../../src/commands/worker.js';
 import type { ControlMessage, ControlPlane } from '../../src/index.js';
 import { InMemoryStateStore, InMemoryTransport, WorkflowEngine } from '../../src/index.js';
 

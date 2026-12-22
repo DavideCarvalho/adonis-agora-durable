@@ -406,8 +406,8 @@ interface TurnEnd {
  */
 interface HeldStep {
   checkpoint: StepCheckpoint;
-  /** Send the task: only once its row is durable. Never rejects. */
-  send: () => Promise<void>;
+  /** Send the task, only once its row is durable: whether the transport took it. Never rejects. */
+  send: () => Promise<boolean>;
 }
 
 /** Most `pending` rows one suspend carries. */
@@ -2315,7 +2315,7 @@ export class WorkflowEngine {
     return (
       (this.runQueue !== undefined ||
         this.controlPlane !== undefined ||
-        this.wakeBus !== undefined) &&
+        (this.wakeBus !== undefined && this.wakeBus.listening !== false)) &&
       typeof this.store.nextDueTimerAt === 'function' &&
       (!this.persistedSchedulesEnabled || typeof this.store.listSchedules === 'function')
     );
@@ -2762,6 +2762,8 @@ export class WorkflowEngine {
     // …and the control-plane subscription a console/REPL process held back (cancels, lifecycle
     // events from other instances): this process is a worker now.
     this.controlPlane?.startSubscriptions?.();
+    // …and the push-wakeup listener, which such a process does not open either.
+    this.wakeBus?.startListening?.();
   }
 
   /**
@@ -8441,7 +8443,12 @@ export class WorkflowEngine {
       for (const step of held) {
         const { seq } = step.checkpoint;
         if (settled.inserted?.includes(seq)) {
-          sent.push(step.send().then(() => this.noteUnconfirmedSend(step.checkpoint)));
+          sent.push(
+            step.send().then((taken) => {
+              // Not taken: its deadline stays, in case the failure is not recorded either.
+              if (taken) this.noteUnconfirmedSend(step.checkpoint);
+            }),
+          );
         }
         // A row this turn did not see is already there: the next turn reads it, now.
         else end.settledSeqs = [...end.settledSeqs, seq];
@@ -11090,25 +11097,29 @@ export class WorkflowEngine {
         checkpoint,
         send: () => {
           started();
-          return dispatch().catch((err) => {
-            // The turn that called the step has parked: the failed send settles the step instead, and
-            // its retries or the body handle it as they would the worker's failure. Not awaited: it
-            // resumes the run, behind the turn this send is part of.
-            this.trackEffect(
-              this.completeRemoteResult({
-                runId,
-                seq,
-                stepId: id,
-                status: 'failed',
-                error: {
-                  message: `could not dispatch step "${step.name}": ${
-                    err instanceof Error ? err.message : String(err)
-                  }`,
-                  retryable: true,
-                },
-              }),
-            );
-          });
+          return dispatch().then(
+            () => true,
+            (err) => {
+              // The turn that called the step has parked: the failed send settles the step instead, and
+              // its retries or the body handle it as they would the worker's failure. Not awaited: it
+              // resumes the run, behind the turn this send is part of.
+              this.trackEffect(
+                this.completeRemoteResult({
+                  runId,
+                  seq,
+                  stepId: id,
+                  status: 'failed',
+                  error: {
+                    message: `could not dispatch step "${step.name}": ${
+                      err instanceof Error ? err.message : String(err)
+                    }`,
+                    retryable: true,
+                  },
+                }),
+              );
+              return false;
+            },
+          );
         },
       })
     ) {
@@ -11265,11 +11276,13 @@ export class WorkflowEngine {
       >;
       const write = insert
         .call(this.store, step.checkpoint)
-        .then((wrote) => {
-          if (wrote) return step.send();
+        .then(async (wrote) => {
+          if (wrote) {
+            await step.send();
+            return;
+          }
           // A row this turn did not see is there: its next turn reads it.
           this.trackEffect(this.resumeImplicit(runId));
-          return undefined;
         })
         .catch((cause) => {
           entry.error ??= { cause };

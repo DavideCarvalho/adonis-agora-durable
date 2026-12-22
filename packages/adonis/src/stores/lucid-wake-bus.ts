@@ -108,6 +108,7 @@ export function createPgWakeBus(db: Database, options: PgWakeBusOptions = {}): W
     }
   };
   let closed = false;
+  let listening = options.listen !== false;
   let client: PgClient | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = minMs;
@@ -162,9 +163,17 @@ export function createPgWakeBus(db: Database, options: PgWakeBusOptions = {}): W
     });
     return connecting;
   };
-  if (options.listen !== false) void connect();
+  if (listening) void connect();
 
   return {
+    get listening() {
+      return listening;
+    },
+    startListening() {
+      if (listening || closed) return;
+      listening = true;
+      void connect();
+    },
     async publish(runId) {
       await connection.rawQuery('select pg_notify(?, ?)', [channel, runId]);
     },

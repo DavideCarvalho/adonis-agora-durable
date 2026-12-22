@@ -15,6 +15,8 @@ interface Entry<I, O> {
 export class GroupCommit<I, O> {
   readonly #queue: Array<Entry<I, O>> = [];
   #flying = 0;
+  /** The ids being committed: a later item of one waits for it, so they never swap places. */
+  readonly #inFlight = new Set<string>();
   readonly #commit: (items: I[]) => Promise<O[]>;
   readonly #kindOf: (item: I) => string;
   readonly #idOf: (item: I) => string;
@@ -52,9 +54,12 @@ export class GroupCommit<I, O> {
   #next(): void {
     while (this.#flying < this.#lanes && this.#queue.length > 0) {
       const batch = this.#take();
+      if (batch.length === 0) return; // what is queued waits for what is in flight
+      for (const entry of batch) this.#inFlight.add(this.#idOf(entry.item));
       this.#flying += 1;
       void this.#send(batch).finally(() => {
         this.#flying -= 1;
+        for (const entry of batch) this.#inFlight.delete(this.#idOf(entry.item));
         this.#next();
       });
     }
@@ -62,15 +67,15 @@ export class GroupCommit<I, O> {
 
   /** The next batch: the oldest item, and the ones behind it that can go with it. */
   #take(): Array<Entry<I, O>> {
-    const [first] = this.#queue;
-    if (this.#queue.length === 1) return this.#queue.splice(0);
-    const kind = this.#kindOf((first as Entry<I, O>).item);
-    const ids = new Set<string>();
+    let kind: string | undefined;
+    const ids = new Set(this.#inFlight);
     const batch: Array<Entry<I, O>> = [];
     const rest: Array<Entry<I, O>> = [];
     for (const entry of this.#queue) {
       const id = this.#idOf(entry.item);
-      if (batch.length < this.#max && !ids.has(id) && this.#kindOf(entry.item) === kind) {
+      const free = batch.length < this.#max && !ids.has(id);
+      if (free && (kind === undefined || this.#kindOf(entry.item) === kind)) {
+        kind ??= this.#kindOf(entry.item);
         batch.push(entry);
       } else rest.push(entry);
       ids.add(id);
