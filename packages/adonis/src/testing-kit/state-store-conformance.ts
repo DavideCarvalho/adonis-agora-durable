@@ -1238,6 +1238,108 @@ export function runStateStoreContract(name: string, makeStore: StateStoreFactory
       },
     );
 
+    t('settleTurn inserts the steps the suspend waits on with it (when it folds)', async () => {
+      if (!store.foldsTurnWrites || !store.settleTurn) return;
+      await store.createRun(run({ status: 'running' }));
+      await store.tryLockRun('r1', 'a', 5_000, 1_000);
+      await store.saveCheckpoint(checkpoint({ seq: 2, output: { kept: true } }));
+      const pending = (seq: number, extra: Partial<StepCheckpoint> = {}) =>
+        checkpoint({
+          seq,
+          stepId: `r1:${seq}`,
+          kind: 'remote',
+          status: 'pending',
+          input: { quote: "it's \\ ?", n: seq },
+          output: undefined,
+          workerGroup: 'pay@eu',
+          ...extra,
+        });
+      const parked = await store.settleTurn(
+        'r1',
+        'a',
+        ['running'],
+        { status: 'suspended', wakeAt: 9_000, updatedAt: new Date(2_000) },
+        {
+          release: 'unlessWakeRequested',
+          waitSeqs: [1, 2, 3],
+          insert: [pending(1), pending(2), pending(3, { transport: 'eu' })],
+        },
+      );
+      expect(parked).toMatchObject({ applied: true, released: true, settledSeqs: [2] });
+      // The position already taken keeps its row, and is reported as not written.
+      expect(parked.inserted?.sort()).toEqual([1, 3]);
+      expect((await store.getCheckpoint('r1', 2))?.output).toEqual({ kept: true });
+      const one = await store.getCheckpoint('r1', 1);
+      expect(one).toMatchObject({
+        status: 'pending',
+        input: { quote: "it's \\ ?", n: 1 },
+        workerGroup: 'pay@eu',
+        stepId: 'r1:1',
+      });
+      expect((await store.getCheckpoint('r1', 3))?.transport).toBe('eu');
+      expect((await store.getRun('r1'))?.lockedBy).toBeUndefined();
+      // An outcome that does not apply writes no step.
+      const late = await store.settleTurn(
+        'r1',
+        'a',
+        ['running'],
+        { status: 'suspended' },
+        { release: 'unlessWakeRequested', insert: [pending(4)] },
+      );
+      expect(late.applied).toBe(false);
+      expect(await store.getCheckpoint('r1', 4)).toBeNull();
+    });
+
+    t(
+      'settleResultsIfPending leases the suspended run with the settle (when it folds)',
+      async () => {
+        if (!store.foldsTurnWrites || !store.settleResultsIfPending) return;
+        const lease = { owner: 'a', leaseUntilMs: 5_000, nowMs: 1_000 };
+        const step = (runId: string) =>
+          checkpoint({ runId, seq: 0, stepId: `${runId}:0`, status: 'pending', output: undefined });
+        const result = (runId: string) => ({
+          runId,
+          seq: 0,
+          status: 'completed' as const,
+          output: { done: runId },
+          finishedAt: new Date(3_000),
+        });
+        for (const [id, patch] of [
+          ['free', {}],
+          ['held', {}],
+          ['busy', { status: 'running' }],
+        ] as const) {
+          await store.createRun(run({ id, status: 'suspended', wakeAt: 7_000, ...patch }));
+          await store.saveCheckpoint(step(id));
+        }
+        await store.updateRun('free', { wakeRequestedAt: 1_234 });
+        await store.tryLockRun('held', 'b', 4_000, 1_000);
+        const settle = async (id: string) =>
+          (await store.settleResultsIfPending?.([result(id)], { lease }))?.[0];
+        const free = await settle('free');
+        expect(free?.checkpoint).toMatchObject({ status: 'completed', output: { done: 'free' } });
+        // The whole run comes back, as a turn needs it.
+        expect(free?.leased).toEqual(await store.getRun('free'));
+        expect(free?.leased).toMatchObject({
+          lockedBy: 'a',
+          lockedUntil: 5_000,
+          status: 'suspended',
+          wakeRequestedAt: 1_234,
+        });
+        // Settled all the same, but not leased: another holder, a turn in flight.
+        for (const id of ['held', 'busy']) {
+          const got = await settle(id);
+          expect(got?.checkpoint.status).toBe('completed');
+          expect(got?.leased).toBeUndefined();
+        }
+        expect((await store.getRun('held'))?.lockedBy).toBe('b');
+        // Settled before: nothing written, nothing leased.
+        await store.releaseRunLock('free', 'a');
+        expect(await settle('free')).toBeNull();
+        expect((await store.getRun('free'))?.lockedBy).toBeUndefined();
+      },
+    );
+
     t(
       'settleTurn writes the outcome and lets go of the lease in one step (when implemented)',
       async () => {

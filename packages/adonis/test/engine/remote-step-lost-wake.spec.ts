@@ -63,7 +63,8 @@ async function until(check: () => boolean | Promise<boolean>, max = 200): Promis
 
 describe('REGRESSION: a step result settled by another instance during the dispatching turn', () => {
   it('resumes the run once the dispatching turn releases its lease', async () => {
-    const store = new HeldSuspendStore();
+    // A store that folds the step into the suspend has no such window: the step is sent after it.
+    const store = new HeldSuspendStore({ roundTripMethods: false });
     const onA = new CapturingTransport();
     const onB = new CapturingTransport();
     const a = new WorkflowEngine({
