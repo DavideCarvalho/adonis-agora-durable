@@ -1,8 +1,8 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import type { StepResult } from '../../../../src/interfaces.js';
 import { BullMQTransport } from '../../../../src/transports/bullmq/bullmq-transport.js';
-import { createBullMQDeps } from '../../../../src/transports/bullmq/deps.js';
 import { backendUrl, uniqueRedisPrefix } from '../../../support/backends.js';
+import { redisBrokers } from '../../../support/redis-brokers.js';
 
 /**
  * Real-backend interop smoke test (spec §11.2). Gated on `DURABLE_REDIS_URL` — skipped locally without it, REQUIRED in
@@ -16,58 +16,66 @@ import { backendUrl, uniqueRedisPrefix } from '../../../support/backends.js';
  */
 const REDIS_URL = backendUrl('DURABLE_REDIS_URL');
 
+let makeDeps = redisBrokers[0]?.makeDeps as (typeof redisBrokers)[number]['makeDeps'];
+
 const closers: Array<() => Promise<void>> = [];
 afterAll(async () => {
   for (const c of closers) await c().catch(() => {});
 });
 
-describe.skipIf(!REDIS_URL)('BullMQTransport over real Redis', () => {
-  it('round-trips a dispatched step through a worker back to onResult', async () => {
-    const prefix = uniqueRedisPrefix('durable-it');
-    const connection = { url: REDIS_URL } as unknown;
-
-    const engine = new BullMQTransport({
-      deps: await createBullMQDeps(connection),
-      prefix,
-      instanceId: 'ts-engine',
+describe.skipIf(!REDIS_URL).each(redisBrokers)(
+  'BullMQTransport over real Redis [$broker]',
+  (broker) => {
+    beforeEach(() => {
+      makeDeps = broker.makeDeps;
     });
-    const worker = new BullMQTransport({
-      deps: await createBullMQDeps(connection),
-      prefix,
-      instanceId: 'ts-worker',
-    });
-    closers.push(
-      () => engine.close(),
-      () => worker.close(),
-    );
+    it('round-trips a dispatched step through a worker back to onResult', async () => {
+      const prefix = uniqueRedisPrefix('durable-it');
+      const connection = { url: REDIS_URL } as unknown;
 
-    worker.handle('interop.echo', async (input) => ({ echoed: input }));
-
-    const got = new Promise<StepResult>((resolve) => {
-      engine.onResult(async (result) => {
-        resolve(result);
+      const engine = new BullMQTransport({
+        deps: await makeDeps(connection),
+        prefix,
+        instanceId: 'ts-engine',
       });
-    });
+      const worker = new BullMQTransport({
+        deps: await makeDeps(connection),
+        prefix,
+        instanceId: 'ts-worker',
+      });
+      closers.push(
+        () => engine.close(),
+        () => worker.close(),
+      );
 
-    await engine.dispatch({
-      runId: 'it-run',
-      seq: 1,
-      name: 'interop.echo',
-      stepId: 'it-run:1',
-      group: 'interop.echo',
-      input: { hello: 'world' },
-      attempt: 0,
-    });
+      worker.handle('interop.echo', async (input) => ({ echoed: input }));
 
-    const result = await Promise.race([
-      got,
-      new Promise<StepResult>((_r, reject) =>
-        setTimeout(() => reject(new Error('timed out waiting for result')), 10_000),
-      ),
-    ]);
+      const got = new Promise<StepResult>((resolve) => {
+        engine.onResult(async (result) => {
+          resolve(result);
+        });
+      });
 
-    expect(result.status).toBe('completed');
-    expect(result.output).toEqual({ echoed: { hello: 'world' } });
-    expect(result.stepId).toBe('it-run:1');
-  }, 20_000);
-});
+      await engine.dispatch({
+        runId: 'it-run',
+        seq: 1,
+        name: 'interop.echo',
+        stepId: 'it-run:1',
+        group: 'interop.echo',
+        input: { hello: 'world' },
+        attempt: 0,
+      });
+
+      const result = await Promise.race([
+        got,
+        new Promise<StepResult>((_r, reject) =>
+          setTimeout(() => reject(new Error('timed out waiting for result')), 10_000),
+        ),
+      ]);
+
+      expect(result.status).toBe('completed');
+      expect(result.output).toEqual({ echoed: { hello: 'world' } });
+      expect(result.stepId).toBe('it-run:1');
+    }, 20_000);
+  },
+);

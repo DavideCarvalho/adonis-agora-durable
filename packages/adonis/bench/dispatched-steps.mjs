@@ -32,10 +32,13 @@ const { createDurableTables } = await dist('stores/lucid-schema.js');
 const { LucidStateStore } = await dist('stores/lucid.js');
 const { BullMQTransport } = await dist('transports/bullmq/bullmq-transport.js');
 const { createBullMQDeps } = await dist('transports/bullmq/deps.js');
+const TRANSPORT = process.env.BENCH_TRANSPORT ?? 'bullmq';
+// BENCH_TRANSPORT=redis: the native Redis broker (2.0) instead of BullMQ's queues.
+const { createRedisBrokerDeps } =
+  TRANSPORT === 'redis' ? await dist('transports/redis/broker.js') : {};
 const { DbTransport } = await dist('transports/db.js');
 const { createDurableTransportTables } = await dist('transports/db-schema.js');
 // BENCH_TRANSPORT=db: the db transport on the bench database instead of BullMQ (no Redis).
-const TRANSPORT = process.env.BENCH_TRANSPORT ?? 'bullmq';
 
 const REDIS_URL = process.env.DURABLE_REDIS_URL ?? 'redis://127.0.0.1:56871';
 const WF = Number(process.env.BENCH_WF ?? 1000);
@@ -52,7 +55,9 @@ async function makeTransport(id, opts = {}, db) {
   if (TRANSPORT === 'db') {
     return new DbTransport({ db: db ?? (await openDb(NAME, POOL)), ...opts });
   }
-  const deps = await createBullMQDeps(REDIS_URL);
+  const deps = createRedisBrokerDeps
+    ? await createRedisBrokerDeps(REDIS_URL, { onError: (err) => console.error(err) })
+    : await createBullMQDeps(REDIS_URL);
   return new BullMQTransport({ deps, prefix: PREFIX, instanceId: id, ...opts });
 }
 

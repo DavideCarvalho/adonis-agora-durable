@@ -6,6 +6,7 @@ import { resolveLucidDatabase } from '../resolve-lucid-db.js';
 import { hintStack } from '../stack.js';
 import { InMemoryTransport } from '../testing/in-memory-transport.js';
 import type { ConcurrencyOption } from './adaptive-concurrency.js';
+import type { BullMQDeps } from './bullmq/deps.js';
 import type { WorkerKeyStore } from './worker-keys.js';
 
 /**
@@ -352,6 +353,26 @@ export interface BullMQTransportConfig {
   messages?: TransportMessagesOptions;
 }
 
+/**
+ * Options for the native Redis transport: everything `transports.bullmq()` takes but its queue
+ * layouts, plus the lease and the upgrade from BullMQ.
+ */
+export interface RedisTransportConfig
+  extends Omit<BullMQTransportConfig, 'taskQueues' | 'taskQueueDrain'> {
+  /**
+   * How long (ms) a worker that went silent (a crash, a kill) keeps the messages it was running before
+   * they go back on the queue. A live worker renews it while it runs them. Default `30_000`.
+   */
+  leaseMs?: number;
+  /**
+   * Also take what is on the BullMQ queues of the same names, for a rolling upgrade from
+   * `transports.bullmq()`: messages from processes not upgraded yet, and what they left behind. Needs
+   * the `bullmq` package, and doubles the connections. Remove it once the fleet is upgraded and those
+   * queues are empty. Default `false`.
+   */
+  drainBullMQ?: boolean;
+}
+
 /** Options for the DB-table-backed (`@adonisjs/lucid`) transport. */
 export interface DbTransportConfig {
   /**
@@ -504,6 +525,62 @@ function describeMessages(
   Object.defineProperty(factory, 'messages', { value: messages ?? {}, enumerable: false });
 }
 
+/** The transport over `deps`' queues: `transports.bullmq()` and `transports.redis()`. */
+async function buildRedisBackedTransport(
+  config: BullMQTransportConfig,
+  ctx: Parameters<TransportFactory>[0],
+  deps: BullMQDeps,
+  label: string,
+): Promise<Transport> {
+  const { BullMQTransport } = await import('./bullmq/bullmq-transport.js');
+  const { createRedisFactory } = await import('./bullmq/deps.js');
+  const makeRegistryRedis =
+    config.workerRegistry?.connection !== undefined
+      ? await createRedisFactory(config.workerRegistry.connection, `transports.${label}()`)
+      : undefined;
+  const messages = await resolveMessageSealer(
+    { app: ctx.app, name: ctx.name ?? label, tenant: ctx.tenant },
+    config.messages,
+  );
+  return new BullMQTransport({
+    deps,
+    messages,
+    ...(config.concurrency !== undefined ? { concurrency: config.concurrency } : {}),
+    ...inherited('partition', config.partition, ctx),
+    ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
+    ...(config.namespace !== undefined ? { namespace: config.namespace } : {}),
+    ...inherited('instanceId', config.instanceId, ctx),
+    ...(config.closeTimeoutMs !== undefined ? { closeTimeoutMs: config.closeTimeoutMs } : {}),
+    ...(config.resultConcurrency !== undefined
+      ? { resultConcurrency: config.resultConcurrency }
+      : {}),
+    ...(config.onError !== undefined ? { onError: config.onError } : {}),
+    ...(config.pingIntervalMs !== undefined ? { pingIntervalMs: config.pingIntervalMs } : {}),
+    ...(config.stepTimeoutMs !== undefined ? { stepTimeoutMs: config.stepTimeoutMs } : {}),
+    ...(config.taskQueues !== undefined ? { taskQueues: config.taskQueues } : {}),
+    ...(config.taskQueueDrain !== undefined ? { taskQueueDrain: config.taskQueueDrain } : {}),
+    ...(config.workerRegistry !== undefined
+      ? {
+          workerRegistry: {
+            ...(config.workerRegistry.legacyScan !== undefined
+              ? { legacyScan: config.workerRegistry.legacyScan }
+              : {}),
+            ...(config.workerRegistry.legacyScanIntervalMs !== undefined
+              ? { legacyScanIntervalMs: config.workerRegistry.legacyScanIntervalMs }
+              : {}),
+            ...(config.workerRegistry.legacyWrites !== undefined
+              ? { legacyWrites: config.workerRegistry.legacyWrites }
+              : {}),
+            ...(config.workerRegistry.legacyWriteIntervalMs !== undefined
+              ? { legacyWriteIntervalMs: config.workerRegistry.legacyWriteIntervalMs }
+              : {}),
+            ...(makeRegistryRedis ? { makeRedis: () => makeRegistryRedis() } : {}),
+          },
+        }
+      : {}),
+  });
+}
+
 export const transports = {
   /**
    * The test-only in-process transport + control plane (the engine's default when no `transport` is
@@ -606,7 +683,6 @@ export const transports = {
    */
   bullmq(config: BullMQTransportConfig): TransportFactory {
     const factory: TransportFactory = async (ctx) => {
-      const { BullMQTransport } = await import('./bullmq/bullmq-transport.js');
       const { createBullMQDeps } = await import('./bullmq/deps.js');
       const deps = await createBullMQDeps(
         config.connection,
@@ -614,51 +690,7 @@ export const transports = {
         config.drainDelay,
         config.stalledInterval !== undefined ? { stalledInterval: config.stalledInterval } : {},
       );
-      const registryDeps =
-        config.workerRegistry?.connection !== undefined
-          ? await createBullMQDeps(config.workerRegistry.connection)
-          : undefined;
-      const messages = await resolveMessageSealer(
-        { app: ctx.app, name: ctx.name ?? 'bullmq', tenant: ctx.tenant },
-        config.messages,
-      );
-      return new BullMQTransport({
-        deps,
-        messages,
-        ...(config.concurrency !== undefined ? { concurrency: config.concurrency } : {}),
-        ...inherited('partition', config.partition, ctx),
-        ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
-        ...(config.namespace !== undefined ? { namespace: config.namespace } : {}),
-        ...inherited('instanceId', config.instanceId, ctx),
-        ...(config.closeTimeoutMs !== undefined ? { closeTimeoutMs: config.closeTimeoutMs } : {}),
-        ...(config.resultConcurrency !== undefined
-          ? { resultConcurrency: config.resultConcurrency }
-          : {}),
-        ...(config.onError !== undefined ? { onError: config.onError } : {}),
-        ...(config.pingIntervalMs !== undefined ? { pingIntervalMs: config.pingIntervalMs } : {}),
-        ...(config.stepTimeoutMs !== undefined ? { stepTimeoutMs: config.stepTimeoutMs } : {}),
-        ...(config.taskQueues !== undefined ? { taskQueues: config.taskQueues } : {}),
-        ...(config.taskQueueDrain !== undefined ? { taskQueueDrain: config.taskQueueDrain } : {}),
-        ...(config.workerRegistry !== undefined
-          ? {
-              workerRegistry: {
-                ...(config.workerRegistry.legacyScan !== undefined
-                  ? { legacyScan: config.workerRegistry.legacyScan }
-                  : {}),
-                ...(config.workerRegistry.legacyScanIntervalMs !== undefined
-                  ? { legacyScanIntervalMs: config.workerRegistry.legacyScanIntervalMs }
-                  : {}),
-                ...(config.workerRegistry.legacyWrites !== undefined
-                  ? { legacyWrites: config.workerRegistry.legacyWrites }
-                  : {}),
-                ...(config.workerRegistry.legacyWriteIntervalMs !== undefined
-                  ? { legacyWriteIntervalMs: config.workerRegistry.legacyWriteIntervalMs }
-                  : {}),
-                ...(registryDeps ? { makeRedis: registryDeps.makeRedis } : {}),
-              },
-            }
-          : {}),
-      });
+      return buildRedisBackedTransport(config, ctx, deps, 'bullmq');
     };
     describeMessages(factory, config.messages);
     return hintStack(factory, [
@@ -669,6 +701,66 @@ export const transports = {
               kind: 'ioredis' as const,
               connection: config.workerRegistry.connection,
               label: 'bullmq registry',
+              purpose: 'worker registry',
+            },
+          ]
+        : []),
+    ]);
+  },
+
+  /**
+   * Run remote steps and workflow tasks cross-process over Redis Streams, on ioredis alone. The same
+   * guarantees and options as {@link bullmq}, at about a tenth of the Redis commands and half the
+   * latency per message. Its wire format is durable 2.0's own: every process on it runs 2.0 or later,
+   * and the NestJS and Python SDKs do not speak it (use {@link bullmq} with those). Redis 6.2+.
+   */
+  redis(config: RedisTransportConfig): TransportFactory {
+    const factory: TransportFactory = async (ctx) => {
+      const { createRedisBrokerDeps, drainingBullMQ } = await import('./redis/broker.js');
+      const concurrency = typeof config.concurrency === 'number' ? config.concurrency : 1;
+      const native = await createRedisBrokerDeps(config.connection, {
+        concurrency,
+        drainDelay: config.drainDelay,
+        stalledInterval: config.stalledInterval,
+        leaseMs: config.leaseMs,
+        onError:
+          config.onError ??
+          ((err) =>
+            console.warn(
+              `[adonis-durable] redis transport: ${err instanceof Error ? err.message : String(err)}`,
+            )),
+      });
+      const deps = config.drainBullMQ
+        ? drainingBullMQ(
+            native,
+            await (await import('./bullmq/deps.js')).createBullMQDeps(
+              config.connection,
+              concurrency,
+              config.drainDelay,
+            ),
+          )
+        : native;
+      // Nothing older than this transport reads its registry, except during an upgrade from BullMQ.
+      const legacy = config.drainBullMQ === true;
+      return buildRedisBackedTransport(
+        {
+          ...config,
+          workerRegistry: { legacyScan: legacy, legacyWrites: legacy, ...config.workerRegistry },
+        },
+        ctx,
+        deps,
+        'redis',
+      );
+    };
+    describeMessages(factory, config.messages);
+    return hintStack(factory, [
+      { kind: 'ioredis', connection: config.connection, label: 'redis', purpose: 'queues' },
+      ...(config.workerRegistry?.connection !== undefined
+        ? [
+            {
+              kind: 'ioredis' as const,
+              connection: config.workerRegistry.connection,
+              label: 'redis registry',
               purpose: 'worker registry',
             },
           ]

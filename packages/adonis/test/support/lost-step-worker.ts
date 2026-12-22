@@ -7,6 +7,7 @@
  */
 import { BullMQTransport } from '../../src/transports/bullmq/bullmq-transport.js';
 import { createBullMQDeps } from '../../src/transports/bullmq/deps.js';
+import { createRedisBrokerDeps } from '../../src/transports/redis/broker.js';
 
 if (!process.env.LOST_STEP_WORKER || !process.send) {
   throw new Error('lost-step-worker.ts is a child-process entry point; set LOST_STEP_WORKER');
@@ -16,10 +17,13 @@ const config = JSON.parse(process.env.LOST_STEP_WORKER) as {
   prefix: string;
   instanceId: string;
   step: string;
+  broker?: 'bullmq' | 'redis';
 };
 
 const transport = new BullMQTransport({
-  deps: await createBullMQDeps(config.redisUrl),
+  deps: await (config.broker === 'redis' ? createRedisBrokerDeps : createBullMQDeps)(
+    config.redisUrl,
+  ),
   prefix: config.prefix,
   instanceId: config.instanceId,
 });

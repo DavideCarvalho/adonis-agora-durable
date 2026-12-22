@@ -273,12 +273,18 @@ export type {
   EventEmitterTransportConfig,
   MemoryTransportConfig,
   QueueTransportConfig,
+  RedisTransportConfig,
   TransportContext,
   TransportFactory,
 } from './transports/factory.js';
 // --- config-driven transport drivers ----------------------------------------
 export { transports } from './transports/factory.js';
 export { QueueTransport, type QueueTransportOptions } from './transports/queue.js';
+export {
+  createRedisBrokerDeps,
+  drainingBullMQ,
+  type RedisBrokerOptions,
+} from './transports/redis/broker.js';
 export { getCurrentWorkflowCtx, workflowAls } from './workflow-als.js';
 export * from './workflow-discovery.js';
 export * from './workflow-events.js';

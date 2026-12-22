@@ -119,6 +119,18 @@ export interface BullMQDeps {
   defaultConcurrency?: number | undefined;
   /** The BullMQ key prefix the queues live under (BullMQ's `prefix`). Absent reads as `bull`. */
   queueKeyPrefix?: string | undefined;
+  /**
+   * The queues batch what is added in one turn of the event loop themselves, so the transport sends
+   * each result on its own instead of packing several into one job. Absent reads as `false`.
+   */
+  batchesAdds?: boolean | undefined;
+  /** The keys that exist while queue `name` holds work. Absent: BullMQ's own. */
+  queueWorkKeys?: ((name: string) => string[]) | undefined;
+  /**
+   * Added to the names of the reply-routing keys. A broker that other brokers' engines cannot read
+   * from sets it, so those engines count as gone and their results ride the shared queue. Absent: none.
+   */
+  replyKeyScope?: string | undefined;
 }
 
 /**
@@ -232,35 +244,30 @@ export interface BullMQWorkerOptions {
   stalledInterval?: number | undefined;
 }
 
-export async function createBullMQDeps(
+/**
+ * Resolve `rawConnection` (a URL, `ConnectionOptions` or an ioredis `Redis`) and a function minting
+ * clients on it: a `duplicate()` of a passed-in instance, or a fresh client with a keepalive floor.
+ * `overrides` are ioredis options on top. `label` names the config in errors.
+ */
+async function redisFactory(
   rawConnection: unknown,
-  concurrency = 1,
-  drainDelay?: number,
-  workerOptions: BullMQWorkerOptions = {},
-): Promise<BullMQDeps> {
-  const stalledInterval = stalledIntervalOf(workerOptions.stalledInterval);
+  label: string,
+): Promise<{
+  connection: unknown;
+  makeRedis: (overrides?: Record<string, unknown>) => RedisLike;
+}> {
   const connection =
     typeof rawConnection === 'string'
       ? redisUrlToOptions(rawConnection)
       : withUrlResolved(rawConnection);
-  const defaultConcurrency = workerConcurrency(concurrency);
-  // Non-literal specifiers: keep `tsc` from resolving 'bullmq'/'ioredis' at build time (they are a
-  // runtime-only dependency of the selected transport), so the wider package builds without them.
-  const bullmqSpecifier = 'bullmq';
   const ioredisSpecifier = 'ioredis';
-  const { Queue, Worker } = (await import(bullmqSpecifier)) as {
-    Queue: new (name: string, opts: unknown) => QueueLike;
-    Worker: new (
-      name: string,
-      processor: (job: JobLike, token?: string) => unknown,
-      opts: unknown,
-    ) => WorkerLike;
-  };
   const { Redis } = (await import(ioredisSpecifier)) as {
     Redis: new (opts?: unknown) => RedisLike;
   };
 
-  const isRedisInstance = (value: unknown): value is RedisLike & { duplicate(): RedisLike } =>
+  const isRedisInstance = (
+    value: unknown,
+  ): value is RedisLike & { duplicate(overrides?: Record<string, unknown>): RedisLike } =>
     value instanceof (Redis as unknown as abstract new (...args: never[]) => object);
 
   // A falsy/empty `connection` would otherwise reach `makeRedis()`'s `{ keepAlive: 10_000, ...connection }`
@@ -275,20 +282,50 @@ export async function createBullMQDeps(
   if (!hasUsableConnection) {
     const got = connection === undefined ? 'undefined' : JSON.stringify(connection);
     throw new Error(
-      `@agora/durable: transports.bullmq() needs a \`connection\` — an ioredis \`Redis\` instance, a connection string, or ConnectionOptions (host/port/path/sentinels/…). Got ${got}, which would otherwise silently fall back to ioredis's own default (127.0.0.1:6379) instead of your app's Redis.`,
+      `@agora/durable: ${label} needs a \`connection\` — an ioredis \`Redis\` instance, a connection string, or ConnectionOptions (host/port/path/sentinels/…). Got ${got}, which would otherwise silently fall back to ioredis's own default (127.0.0.1:6379) instead of your app's Redis.`,
     );
   }
+  const makeRedis = (overrides: Record<string, unknown> = {}): RedisLike =>
+    isRedisInstance(connection)
+      ? connection.duplicate(overrides)
+      : new Redis({ keepAlive: 10_000, ...(connection as object), ...overrides });
+  return { connection, makeRedis };
+}
+
+/** Clients on `connection` for the native broker (see `../redis/broker.ts`). */
+export async function createRedisFactory(
+  connection: unknown,
+  label: string,
+): Promise<(overrides?: Record<string, unknown>) => RedisLike> {
+  return (await redisFactory(connection, label)).makeRedis;
+}
+
+export async function createBullMQDeps(
+  rawConnection: unknown,
+  concurrency = 1,
+  drainDelay?: number,
+  workerOptions: BullMQWorkerOptions = {},
+): Promise<BullMQDeps> {
+  const stalledInterval = stalledIntervalOf(workerOptions.stalledInterval);
+  const defaultConcurrency = workerConcurrency(concurrency);
+  // Non-literal specifiers: keep `tsc` from resolving 'bullmq'/'ioredis' at build time (they are a
+  // runtime-only dependency of the selected transport), so the wider package builds without them.
+  const bullmqSpecifier = 'bullmq';
+  const { Queue, Worker } = (await import(bullmqSpecifier)) as {
+    Queue: new (name: string, opts: unknown) => QueueLike;
+    Worker: new (
+      name: string,
+      processor: (job: JobLike, token?: string) => unknown,
+      opts: unknown,
+    ) => WorkerLike;
+  };
+  const { connection, makeRedis } = await redisFactory(rawConnection, 'transports.bullmq()');
 
   // Workers require `maxRetriesPerRequest: null`; preserve a passed-in Redis instance as-is.
   const workerConnection = (): unknown =>
     connection && typeof connection === 'object' && !('options' in connection)
       ? { ...(connection as object), maxRetriesPerRequest: null }
       : connection;
-
-  const makeRedis = (): RedisLike => {
-    if (isRedisInstance(connection)) return connection.duplicate();
-    return new Redis({ keepAlive: 10_000, ...(connection as object) });
-  };
 
   return {
     makeQueue: (name) => new Queue(name, { connection }),
@@ -299,7 +336,7 @@ export async function createBullMQDeps(
         drainDelay: drainDelayOf(drainDelay),
         ...(stalledInterval !== undefined ? { stalledInterval } : {}),
       }),
-    makeRedis,
+    makeRedis: () => makeRedis(),
     defaultConcurrency,
     queueKeyPrefix: 'bull',
   };

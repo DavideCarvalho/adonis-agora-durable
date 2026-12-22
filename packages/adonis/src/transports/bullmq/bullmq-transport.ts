@@ -819,7 +819,7 @@ export class BullMQTransport implements Transport {
   async #publishResult(plain: StepResult, replyTo?: string, seal = true): Promise<void> {
     const result = seal ? await this.#messages.seal('result', plain) : plain;
     if (replyTo !== undefined && (await this.#publishReply(result, replyTo))) return;
-    if (!(await this.#resultBatchesConsumed())) {
+    if (this.#deps.batchesAdds || !(await this.#resultBatchesConsumed())) {
       await this.#queue(resultsName(this.#effectivePrefix())).add(
         'result',
         result,
@@ -1297,7 +1297,9 @@ export class BullMQTransport implements Transport {
     const client = this.#workerRedisClient();
     if (!client.exists) return;
     const exists = client.exists.bind(client);
-    const bull = this.#deps.queueKeyPrefix ?? 'bull';
+    const workKeys =
+      this.#deps.queueWorkKeys ??
+      ((name: string) => queueWorkKeys(this.#deps.queueKeyPrefix ?? 'bull', name));
     const queues = this.#otherLayoutQueues();
     for (const [name, entry] of [...this.#drainWorkers]) {
       if (this.#closing) return;
@@ -1306,13 +1308,13 @@ export class BullMQTransport implements Transport {
         entry.tokens = tokens;
         entry.worker.concurrency = groupedSlots(this.#handlerLimiter().limit, tokens.size);
       }
-      if ((await exists(...queueWorkKeys(bull, name))) > 0) continue;
+      if ((await exists(...workKeys(name))) > 0) continue;
       this.#drainWorkers.delete(name);
       await entry.worker.close();
     }
     const idle = [...queues.keys()].filter((name) => !this.#drainWorkers.has(name));
     if (idle.length === 0) return;
-    const keys = idle.flatMap((name) => queueWorkKeys(bull, name));
+    const keys = idle.flatMap((name) => workKeys(name));
     let found = 0;
     for (let at = 0; at < keys.length && found === 0; at += DRAIN_EXISTS_CHUNK) {
       found += await exists(...keys.slice(at, at + DRAIN_EXISTS_CHUNK));
@@ -1320,7 +1322,7 @@ export class BullMQTransport implements Transport {
     if (found === 0) return;
     for (const name of idle) {
       if (this.#closing) return;
-      if ((await exists(...queueWorkKeys(bull, name))) === 0) continue;
+      if ((await exists(...workKeys(name))) === 0) continue;
       // close() collects the workers it stops when it starts: never add one after that.
       if (this.#closing) return;
       const tokens = queues.get(name) as Set<string>;
@@ -1595,6 +1597,11 @@ export class BullMQTransport implements Transport {
   onResult(handler: (result: StepResult) => Promise<void>): void {
     if (this.#resultsWorker) return;
     this.#resultHandlers.add(handler);
+    if (!this.#deps.batchesAdds) this.#consumeResultBatches(handler);
+    this.#consumeResults(handler);
+  }
+
+  #consumeResultBatches(handler: (result: StepResult) => Promise<void>): void {
     this.#resultBatchesWorker = this.#makeWorker(
       resultBatchesName(this.#effectivePrefix()),
       async (job) => {
@@ -1618,6 +1625,9 @@ export class BullMQTransport implements Transport {
       if (this.#hasOnError) this.#onError(giveUp);
       else console.error(`[adonis-durable] ${giveUp.message}`);
     });
+  }
+
+  #consumeResults(handler: (result: StepResult) => Promise<void>): void {
     this.#resultsWorker = this.#makeWorker(
       resultsName(this.#effectivePrefix()),
       async (job) => {
@@ -1656,6 +1666,11 @@ export class BullMQTransport implements Transport {
     if (!r.exists || !r.del || !r.sadd || !r.srem || !r.smembers) return undefined;
     return r as RedisLike &
       Required<Pick<RedisLike, 'exists' | 'del' | 'sadd' | 'srem' | 'smembers'>>;
+  }
+
+  /** The prefix of the reply-routing keys (see `BullMQDeps.replyKeyScope`). */
+  #replyKeyPrefix(): string {
+    return `${this.#effectivePrefix()}${this.#deps.replyKeyScope ?? ''}`;
   }
 
   /** Run `start` now, or once consumers start (see {@link deferConsumers}). */
@@ -1704,8 +1719,13 @@ export class BullMQTransport implements Transport {
       if (this.#closing) return;
       const beat = async (): Promise<void> => {
         try {
-          await redis.set(replyAliveKey(prefix, replyTo), '1', 'PX', this.#replyAliveTtlMs);
-          await redis.sadd(replyInstancesKey(prefix), replyTo);
+          await redis.set(
+            replyAliveKey(this.#replyKeyPrefix(), replyTo),
+            '1',
+            'PX',
+            this.#replyAliveTtlMs,
+          );
+          await redis.sadd(replyInstancesKey(this.#replyKeyPrefix()), replyTo);
         } catch {
           // The next beat retries; a lapsed key only sends this instance's results to the shared queue.
         }
@@ -1740,7 +1760,7 @@ export class BullMQTransport implements Transport {
     if (known && Date.now() - known.at < 1_000) return known.alive;
     const redis = this.#replyRedis();
     if (!redis) return false;
-    const alive = (await redis.exists(replyAliveKey(this.#effectivePrefix(), id))) === 1;
+    const alive = (await redis.exists(replyAliveKey(this.#replyKeyPrefix(), id))) === 1;
     this.#replyAliveCache.set(id, { alive, at: Date.now() });
     return alive;
   }
@@ -1760,6 +1780,15 @@ export class BullMQTransport implements Transport {
     // being published go out together in the next. A batch that cannot be published goes to the
     // shared results, one result per job.
     const queue = replyQueueName(this.#effectivePrefix(), replyTo);
+    if (this.#deps.batchesAdds) {
+      try {
+        await this.#queue(queue).add('result', result, resultJobOptions());
+      } catch {
+        return false;
+      }
+      this.#startReplySweeper();
+      return true;
+    }
     let outbox = this.#replyOutboxes.get(queue);
     if (!outbox) {
       outbox = { entries: [], publishing: false };
@@ -1832,9 +1861,9 @@ export class BullMQTransport implements Transport {
     const redis = this.#replyRedis();
     if (!redis || this.#closing) return;
     const prefix = this.#effectivePrefix();
-    for (const id of await redis.smembers(replyInstancesKey(prefix))) {
+    for (const id of await redis.smembers(replyInstancesKey(this.#replyKeyPrefix()))) {
       if (id === this.#replyId || this.#closing) continue;
-      const alive = (await redis.exists(replyAliveKey(prefix, id))) === 1;
+      const alive = (await redis.exists(replyAliveKey(this.#replyKeyPrefix(), id))) === 1;
       const drain = this.#replyDrains.get(id);
       if (alive) {
         if (drain) {
@@ -1871,8 +1900,8 @@ export class BullMQTransport implements Transport {
       this.#replyDrains.delete(id);
       await drain.worker.close().catch(() => undefined);
       // Forgotten only while still dead: an instance that came back re-adds itself on its next beat.
-      if ((await redis.exists(replyAliveKey(prefix, id))) === 0) {
-        await redis.srem(replyInstancesKey(prefix), id);
+      if ((await redis.exists(replyAliveKey(this.#replyKeyPrefix(), id))) === 0) {
+        await redis.srem(replyInstancesKey(this.#replyKeyPrefix()), id);
       }
     }
   }
@@ -2917,7 +2946,7 @@ export class BullMQTransport implements Transport {
     if (this.#replyId !== undefined && this.#replyBeatTimer && this.#replyRedisClient?.del) {
       await withTimeout(
         this.#replyRedisClient
-          .del(replyAliveKey(this.#effectivePrefix(), this.#replyId))
+          .del(replyAliveKey(this.#replyKeyPrefix(), this.#replyId))
           .catch(() => undefined),
         this.#closeTimeoutMs,
       );
