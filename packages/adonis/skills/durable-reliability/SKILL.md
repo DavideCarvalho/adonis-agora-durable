@@ -63,8 +63,11 @@ export const chargeCard = defineStep(
 `FatalError` carries `retryable: false`, which the step result builders read; a
 worker in another runtime gets the same effect by throwing any error with
 `retryable: false` (and an optional `code`). A dispatched step WITHOUT `timeoutMs` takes the durable path: failure → persist
-`wakeAt = now + backoff(attempt)` on the checkpoint → suspend → the timer poller
-re-dispatches. Crash-safe, never held in memory.
+`wakeAt = now + backoff(attempt)` on the checkpoint → suspend → wake and
+re-dispatch when it is due. The wake time is persisted (the timer poll is the
+fallback), and a due time within `timerWakeHorizonMs` (default 5 minutes) also
+arms an in-process timer on the suspending instance, so it wakes within
+milliseconds of its due time. Crash-safe.
 
 ## Core patterns
 
@@ -109,7 +112,8 @@ Source: `docs/reliability/sagas.mdx`.
 ### Pattern 2 — flow-control queues + fleet-wide admission
 
 Cap concurrency/rate durably — a blocked call re-suspends with a persisted
-`retryAt`, driven by the timer poller (nothing waits in memory):
+`retryAt` and retries when due (the timer poll is the fallback; a due time
+within `timerWakeHorizonMs`, default 5 minutes, also wakes in process):
 
 ```ts no-check title="config/durable.ts"
 queues: [{ name: 'emails', concurrency: 10, rateLimit: { limit: 1000, periodMs: 3_600_000 } }],
