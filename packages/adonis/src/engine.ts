@@ -375,8 +375,8 @@ export type SingletonLimit = (key: string, input: unknown) => number | Promise<n
  */
 interface HeldStep {
   checkpoint: StepCheckpoint;
-  /** Send the task: only once its row is durable. Never rejects. */
-  send: () => Promise<void>;
+  /** Send the task, only once its row is durable: whether the transport took it. Never rejects. */
+  send: () => Promise<boolean>;
 }
 
 /** Most `pending` rows one suspend carries. */
@@ -1482,6 +1482,8 @@ export class WorkflowEngine {
   private readonly customClock: boolean;
   private wakeBus: WakeBus | undefined;
   private unsubscribeWakeBus: (() => void) | undefined;
+  /** {@link startConsumers} was called: this process is a worker, across config reloads too. */
+  private consumersStarted = false;
   /** Runs a caller just locked to execute now, so their turn has nothing to prove and no await to add. */
   private readonly lockedForTurn = new Set<string>();
   /** Runs this instance holds for a moment and will release, not to execute (see {@link handOffDue}). */
@@ -2052,6 +2054,11 @@ export class WorkflowEngine {
     this.stalledAfterMs = Math.max(60_000, deps.stalledAfterMs ?? 900_000);
     this.trackStepStart = nextTrackStepStart;
     this.timerWakeHorizonMs = timerWakeHorizonOf(deps.timerWakeHorizonMs);
+    // Turned off: the poll has the timers armed so far too.
+    if (this.timerWakeHorizonMs === 0) {
+      for (const timer of this.timerWakes.values()) clearTimeout(timer);
+      this.timerWakes.clear();
+    }
     this.bindWakeBus(deps.wakeBus);
     this.blockedPollMs = nextBlockedPollMs;
     this.usesInProcessDispatch = nextUsesInProcessDispatch;
@@ -2061,6 +2068,8 @@ export class WorkflowEngine {
     const stopOld = this.stopRunConsumer;
     this.stopRunConsumer = undefined;
     if (stopOld) this.trackEffect(Promise.resolve(stopOld()).catch(() => undefined));
+    // The new generation of a console process is built holding its consumers back, as at boot.
+    if (this.consumersStarted) this.startConsumers();
     this.consumeRuns();
   }
 
@@ -2289,6 +2298,8 @@ export class WorkflowEngine {
     handBack: (run: WorkflowRun) => Promise<void>,
   ): Promise<void> {
     if (isTerminalRun(run.status) || this.draining) {
+      this.turnHistory.delete(run.id);
+      this.turnStarted.delete(run.id);
       await this.store.releaseRunLock(run.id, this.instanceId).catch(() => undefined);
       if (!isTerminalRun(run.status)) await handBack(run);
       return;
@@ -2563,14 +2574,14 @@ export class WorkflowEngine {
    */
   /** Whether a {@link WakeBus} carries "there is work" to this instance (push wakeups opted in). */
   get pushWakeups(): boolean {
-    return this.wakeBus !== undefined;
+    return this.wakeBus !== undefined && this.wakeBus.listening !== false;
   }
 
   get idleBackoffSupported(): boolean {
     return (
       (this.runQueue !== undefined ||
         this.controlPlane !== undefined ||
-        this.wakeBus !== undefined) &&
+        (this.wakeBus !== undefined && this.wakeBus.listening !== false)) &&
       typeof this.store.nextDueTimerAt === 'function' &&
       (!this.persistedSchedulesEnabled || typeof this.store.listSchedules === 'function')
     );
@@ -3017,6 +3028,9 @@ export class WorkflowEngine {
     // …and the control-plane subscription a console/REPL process held back (cancels, lifecycle
     // events from other instances): this process is a worker now.
     this.controlPlane?.startSubscriptions?.();
+    // …and the push-wakeup listener, which such a process does not open either.
+    this.wakeBus?.startListening?.();
+    this.consumersStarted = true;
   }
 
   /**
@@ -8756,7 +8770,12 @@ export class WorkflowEngine {
       for (const step of held) {
         const { seq } = step.checkpoint;
         if (combined.inserted?.includes(seq)) {
-          sent.push(step.send().then(() => this.noteUnconfirmedSend(step.checkpoint)));
+          sent.push(
+            step.send().then((taken) => {
+              // Not taken: its deadline stays, in case the failure is not recorded either.
+              if (taken) this.noteUnconfirmedSend(step.checkpoint);
+            }),
+          );
         }
         // A row this turn did not see is already there: the next turn reads it, now.
         else combined.settledSeqs = [...combined.settledSeqs, seq];
@@ -11420,25 +11439,29 @@ export class WorkflowEngine {
         checkpoint,
         send: () => {
           started();
-          return dispatch().catch((err) => {
-            // The turn that called the step has parked: the failed send settles the step instead, and
-            // its retries or the body handle it as they would the worker's failure. Not awaited: it
-            // resumes the run, behind the turn this send is part of.
-            this.trackEffect(
-              this.completeRemoteResult({
-                runId,
-                seq,
-                stepId: id,
-                status: 'failed',
-                error: {
-                  message: `could not dispatch step "${step.name}": ${
-                    err instanceof Error ? err.message : String(err)
-                  }`,
-                  retryable: true,
-                },
-              }),
-            );
-          });
+          return dispatch().then(
+            () => true,
+            (err) => {
+              // The turn that called the step has parked: the failed send settles the step instead, and
+              // its retries or the body handle it as they would the worker's failure. Not awaited: it
+              // resumes the run, behind the turn this send is part of.
+              this.trackEffect(
+                this.completeRemoteResult({
+                  runId,
+                  seq,
+                  stepId: id,
+                  status: 'failed',
+                  error: {
+                    message: `could not dispatch step "${step.name}": ${
+                      err instanceof Error ? err.message : String(err)
+                    }`,
+                    retryable: true,
+                  },
+                }),
+              );
+              return false;
+            },
+          );
         },
       })
     ) {
@@ -11599,11 +11622,13 @@ export class WorkflowEngine {
       >;
       const write = insert
         .call(this.store, step.checkpoint)
-        .then((wrote) => {
-          if (wrote) return step.send();
+        .then(async (wrote) => {
+          if (wrote) {
+            await step.send();
+            return;
+          }
           // A row this turn did not see is there: its next turn reads it.
           this.trackEffect(this.resumeImplicit(runId));
-          return undefined;
         })
         .catch((cause) => {
           entry.error ??= { cause };

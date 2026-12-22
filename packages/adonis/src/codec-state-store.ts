@@ -23,6 +23,7 @@ import type {
   StepSettlement,
   TurnSettle,
   TurnStart,
+  WakeBus,
   WorkflowRun,
 } from './interfaces.js';
 import { scanRunValueFacets } from './run-value-facets.js';
@@ -136,6 +137,8 @@ export class CodecStateStore implements StateStore {
     results: StepResultSettlement[],
     opts?: { lease?: SettleLease | undefined },
   ) => Promise<(SettledStepResult | null)[]>;
+  /** The inner store's: a wake names a run, it carries no payload. Bound only when it has one. */
+  readonly createWakeBus?: (options?: object) => WakeBus | undefined;
   /** The inner store's. */
   readonly foldsTurnWrites?: boolean | undefined;
   /** Encodes like {@link saveCheckpoint}. Bound only when the inner store has it. */
@@ -324,6 +327,9 @@ export class CodecStateStore implements StateStore {
         );
     }
     this.foldsTurnWrites = inner.foldsTurnWrites;
+    const wakeBus = (inner as { createWakeBus?: (options?: object) => WakeBus | undefined })
+      .createWakeBus;
+    if (wakeBus) this.createWakeBus = (options) => wakeBus.call(inner, options);
     const insertIfAbsent = inner.insertCheckpointIfAbsent;
     if (insertIfAbsent) {
       this.insertCheckpointIfAbsent = (cp) => insertIfAbsent.call(inner, this.encCp(cp));

@@ -60,6 +60,25 @@ describe('GroupCommit', () => {
     expect(batches).toEqual([['0'], ['1', '3', '4'], ['1', '5'], ['x2'], ['2']]);
   });
 
+  it('never has two items of one id in flight, whatever lanes are free', async () => {
+    const batches: string[][] = [];
+    const releases: Array<() => void> = [];
+    const group = make(async (items) => {
+      batches.push(items.map((i) => i.id));
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return items.map((i) => i.id);
+    }, 2);
+    const all = ['a', 'a', 'b'].map((id) => group.run({ id }));
+    // The second lane takes `b`, past the `a` that waits for the first.
+    expect(batches).toEqual([['a'], ['b']]);
+    releases.shift()?.();
+    await all[0];
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(batches).toEqual([['a'], ['b'], ['a']]);
+    for (const release of releases) release();
+    await Promise.all(all);
+  });
+
   it('fails only the write at fault', async () => {
     const group = make(async (items) => {
       await new Promise((resolve) => setImmediate(resolve));

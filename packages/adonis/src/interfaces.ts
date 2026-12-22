@@ -462,6 +462,13 @@ export interface WakeBus {
    * published while it was down are lost, so the subscriber should look for work once.
    */
   subscribe(listener: (runId: string | undefined) => void): () => void;
+  /**
+   * Whether this process is told of published work. `false` for one that only publishes. Absent reads
+   * as `true`.
+   */
+  readonly listening?: boolean | undefined;
+  /** Start listening, in a process that only published so far (a worker loop starting). Idempotent. */
+  startListening?(): void;
   /** Stop listening and release the channel's connection. */
   close(): Promise<void>;
 }

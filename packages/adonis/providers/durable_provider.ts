@@ -609,8 +609,9 @@ export default class DurableProvider {
         prepared.wakeBus =
           wakeStore.createWakeBus({
             listen,
-            // A listener outage is logged once, and its recovery once: the poll covers the gap.
-            ...(listen ? wakeBusLogHooks(await this.#resolveLogger()) : {}),
+            // A listener outage is logged once, and its recovery once: the poll covers the gap. (A
+            // process that only publishes starts listening when a worker loop starts in it.)
+            ...wakeBusLogHooks(await this.#resolveLogger()),
           }) ?? null;
       }
       return prepared;

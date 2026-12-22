@@ -10,4 +10,6 @@ Faster engine, with nothing to change in your app.
 - **`wakeups: 'push'` (Postgres, opt-in)** uses `LISTEN/NOTIFY` so a run started in another process is picked up in milliseconds. An idle worker then polls every 30 seconds.
 - **`trackStepStart: { afterMs }`** writes the `running` marker only for local steps slower than `afterMs`.
 
+Also fixed: reloading the config of a `node ace durable:work` process left its new transport without consumers, so the worker stopped taking work.
+
 What you may notice: a dispatched step is sent right after its run is parked, and a run waiting on a step shows a `wakeAt` at most one lease away. See the upgrade notes in the troubleshooting page.
