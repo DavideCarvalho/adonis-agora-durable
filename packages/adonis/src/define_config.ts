@@ -614,6 +614,7 @@ export type DurableConfig = StandaloneConfig | ControlPlaneConfig | TenantConfig
 export function defineConfig(config: TenantConfig): TenantConfig;
 export function defineConfig(config: ControlPlaneConfig): ControlPlaneConfig;
 export function defineConfig(config?: StandaloneConfig): StandaloneConfig;
+export function defineConfig(config: DurableConfig): DurableConfig;
 export function defineConfig(config: DurableConfig = { topology: 'standalone' }): DurableConfig {
   // `role` was renamed to `topology` in 1.0. Refuse the old key: ignoring it would boot a
   // control-plane or tenant config as `standalone`, silently.

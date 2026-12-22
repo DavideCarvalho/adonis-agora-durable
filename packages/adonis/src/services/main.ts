@@ -1,4 +1,5 @@
-import type { DurableConfig } from '../define_config.js';
+import { configProvider } from '@adonisjs/core';
+import { type DurableConfig, defineConfig } from '../define_config.js';
 import { WorkflowEngine } from '../engine.js';
 import { DURABLE_RUN_GATEWAY } from '../role_bindings.js';
 import type { RunGateway } from '../run-gateway/interface.js';
@@ -34,7 +35,9 @@ let engine: WorkflowEngine;
 // then for the boot phase, preserving the eager top-level population consumers already rely on.
 const app = await whenBootedApp();
 await app.booted(async () => {
-  const config = app.config.get<DurableConfig>('durable', {});
+  const raw = app.config.get<unknown>('durable', {});
+  const resolved = await configProvider.resolve<DurableConfig>(app, raw);
+  const config = defineConfig(((resolved !== null ? resolved : raw) ?? {}) as DurableConfig);
   const topology = config.topology ?? 'standalone';
   runGateway = await app.container.make(DURABLE_RUN_GATEWAY);
   // Expose the engine only for store topologies — a tenant pod has no engine binding to resolve.
@@ -43,4 +46,20 @@ await app.booted(async () => {
   }
 });
 
-export { engine as default, runGateway };
+/**
+ * Reload `config/durable.ts` without a redeploy (the same entry point as `engine.reload()`). With no
+ * argument the stored config source (a plain object or `configProvider.create(...)`) is resolved
+ * again; pass a config to apply one directly. Returns the applied config; invalid configs and
+ * failing driver factories reject while the previous config keeps working. A `tenant` pod has no
+ * engine and rejects with a clear error.
+ */
+async function reload(nextConfig?: DurableConfig): Promise<DurableConfig> {
+  if (!engine) {
+    throw new Error(
+      '[@adonis-agora/durable] reload() is not supported on the "tenant" topology (no WorkflowEngine); restart the app to change its config',
+    );
+  }
+  return engine.reload(nextConfig);
+}
+
+export { engine as default, reload, runGateway };

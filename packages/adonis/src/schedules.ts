@@ -191,10 +191,15 @@ const TICK_BATCH = 100;
  */
 export class ScheduleClient {
   constructor(
-    private readonly store: StateStore,
+    private store: StateStore,
     private readonly host: ScheduleHost,
     private readonly options: ScheduleClientOptions = {},
   ) {}
+
+  /** @internal Point later schedule operations at a new store after a live reload. */
+  rebindStore(store: StateStore): void {
+    this.store = store;
+  }
 
   private now(): number {
     return (this.options.clock ?? Date.now)();

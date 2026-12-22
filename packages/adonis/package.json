@@ -1,6 +1,6 @@
 {
   "name": "@adonis-agora/durable",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Durable cross-app workflows for AdonisJS — deterministic replay engine, AdonisJS binding, ace commands, dashboard, OpenTelemetry, Telescope, testing harness and Redis admission, all in one package. Part of the Agora ecosystem.",
   "license": "MIT",
   "repository": {
@@ -196,8 +196,8 @@
     }
   },
   "devDependencies": {
-    "@adonis-agora/authkit-client": "1.1.1",
-    "@adonis-agora/diagnostics": "1.0.1",
+    "@adonis-agora/authkit-client": "1.1.2",
+    "@adonis-agora/diagnostics": "1.0.2",
     "@adonis-agora/durable-dashboard": "workspace:*",
     "@adonisjs/assembler": "8.6.2",
     "@adonisjs/auth": "10.1.1",
@@ -214,7 +214,7 @@
     "@types/node": "26.6.12",
     "arktype": "2.2.10",
     "better-sqlite3": "13.2.0",
-    "bullmq": "6.7.14",
+    "bullmq": "6.7.15",
     "cron-parser": "5.10.7",
     "ioredis": "6.2.0",
     "jose": "6.3.1",

@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { configProvider } from '@adonisjs/core';
 import type { ApplicationService } from '@adonisjs/core/types';
 import type { AdmissionContext } from '../src/admissions/factory.js';
 import { type DurableTenantIdentity, resolveDurableTenant } from '../src/authkit-tenant.js';
@@ -29,7 +30,11 @@ import {
   consoleAppKey,
 } from '../src/dashboard/federation.js';
 import { storeDashboardEngine } from '../src/dashboard/gateway-adapter.js';
-import type { DurableConfig, DurableConsoleCommandsConfig } from '../src/define_config.js';
+import {
+  type DurableConfig,
+  type DurableConsoleCommandsConfig,
+  defineConfig,
+} from '../src/define_config.js';
 import { stopDiagnosticsDeliveries } from '../src/diagnostics/transport.js';
 import { discoveryRoots, type RootedBarrel } from '../src/discovery-roots.js';
 import { registerDoctorChecks } from '../src/doctor/agora_doctor.js';
@@ -66,6 +71,7 @@ import {
   type WorkflowsBarrel,
 } from '../src/index.js';
 import { MESSAGE_KEY_PATH } from '../src/messages/tenant-keys.js';
+import type { QueueConfig } from '../src/queue.js';
 import {
   DURABLE_RUN_GATEWAY,
   DURABLE_RUN_REQUEST_RESPONDER,
@@ -79,7 +85,7 @@ import {
 import { messageKeyRoute } from '../src/run-gateway/message-key-route.js';
 import { tenantScopedGateway } from '../src/run-gateway/tenant-scoped-gateway.js';
 import { enableRunTraceScope } from '../src/run-trace.js';
-import { resolveSchedules } from '../src/scheduler.js';
+import { resolveSchedules, type ScheduledWorkflow } from '../src/scheduler.js';
 import { setBootedApp } from '../src/services/booted_app.js';
 import { describeStackUse, durableStackUses } from '../src/stack.js';
 import { wakeBusLogHooks } from '../src/stores/lucid-wake-bus.js';
@@ -138,6 +144,29 @@ const DIAGNOSTICS_EMIT = Symbol.for('@agora/diagnostics:emit');
 /** How long after boot an onError route unserved at boot is checked again before it is reported. */
 const UNSERVED_ROUTES_RECHECK_MS = 30_000;
 
+type PreparedTransport = Transport & { close?: () => Promise<void> };
+type PreparedControlPlane = ControlPlane & { close?: () => Promise<void> };
+
+/** One config generation's config-dependent resources, built before any live swap. */
+interface PreparedResources {
+  config: DurableConfig;
+  topology: 'standalone' | 'control-plane';
+  store: StateStore;
+  transport: PreparedTransport;
+  pooledNamed: Array<{ id: string; transport: Transport }>;
+  pooledTransportList: PreparedTransport[];
+  controlPlane: PreparedControlPlane | null;
+  /** The push-wakeup channel's listening connection (`wakeups: 'push'`). */
+  wakeBus: WakeBus | null;
+  admission: AdmissionBackend | null;
+  queues: QueueConfig[];
+  bootBuilt: string[];
+  onDemandIds: string[];
+  logger: WorkerLogger | undefined;
+  onDemandTransports: OnDemandTransports | undefined;
+  closed: boolean;
+}
+
 export default class DurableProvider {
   #detachDiagnostics: (() => void) | null = null;
   #runTraceScopeEnabled = false;
@@ -148,8 +177,6 @@ export default class DurableProvider {
   /** Set by `shutdown()`: a transport whose on-demand build finishes after it is closed at once. */
   #shuttingDown = false;
   #controlPlane: (ControlPlane & { close?: () => Promise<void> }) | null = null;
-  /** The push-wakeup channel's listening connection (`wakeups: 'push'`), closed on shutdown. */
-  #wakeBus: WakeBus | null = null;
   /** How this app answers the federated console, once it does (the doctor reads it). */
   #consoleAnswering: AppConsoleResolution | undefined;
   /** Opens the console channel prepared at boot (in `ready()`, or when a worker loop starts). */
@@ -165,10 +192,30 @@ export default class DurableProvider {
   #stopEmbeddedWorker: (() => void) | null = null;
   /** The embedded loop itself, awaited on shutdown so it drains before the transport closes. */
   #embeddedWorkerLoop: Promise<unknown> | null = null;
+  /** Mutable live options the embedded loop reads on each tick (config reload applies without stopping). */
+  #embeddedWorkerLive:
+    | {
+        intervalMs: number;
+        maxIdleIntervalMs?: number | undefined;
+        schedules: readonly ScheduledWorkflow[];
+      }
+    | undefined;
   /** The store-backed engine once resolved (store topologies), drained on shutdown. */
   #engine: WorkflowEngine | null = null;
   /** The shutdown budget: `worker.drainTimeoutMs`, else `drainTimeoutMs`, else 10s. */
   #drainTimeoutMs = 10_000;
+  /** The raw `config/durable.ts` export captured at register time (plain config or configProvider). */
+  #rawConfig: unknown;
+  /** The last config resolved/validated and applied. */
+  #config: DurableConfig | undefined;
+  /** Resolves a configProvider in `register()`/`boot()`; rejected invalid configs fail boot. */
+  #configSetup: Promise<DurableConfig | undefined> | undefined;
+  #registered = false;
+  /** Serializes overlapping reloads so an older one cannot replace a newer one. */
+  #reloadQueue: Promise<unknown> = Promise.resolve();
+  /** The current config-dependent resource generation (closed on reload/shutdown). */
+  #resources: PreparedResources | null = null;
+  #ready = false;
 
   constructor(protected app: ApplicationService) {}
 
@@ -180,32 +227,524 @@ export default class DurableProvider {
     // Hand the booted app to `services/main` so its eager population reads the SAME @adonisjs/core
     // copy bin/server booted, never a pnpm-split non-booted one (see services/booted_app.ts).
     setBootedApp(this.app);
-    const config = this.app.config.get<DurableConfig>('durable', {});
+    this.#rawConfig = this.app.config.get<unknown>('durable', {});
+    if (this.#isConfigProvider(this.#rawConfig)) {
+      // A config provider resolves asynchronously; boot()/ready() await this before binding is used.
+      this.#configSetup = this.#resolveConfig(this.#rawConfig).then((config) => {
+        this.#applyRegister(config);
+        return config;
+      });
+      // Avoid an unhandled rejection before boot() awaits the same promise; boot() still rejects.
+      void this.#configSetup.catch(() => undefined);
+      return;
+    }
+    const config = defineConfig((this.#rawConfig ?? {}) as DurableConfig);
+    this.#applyRegister(config);
+  }
+
+  /** Whether a raw `config/durable.ts` export is a `configProvider.create(...)` object. */
+  #isConfigProvider(raw: unknown): boolean {
+    return (
+      !!raw &&
+      typeof raw === 'object' &&
+      'type' in raw &&
+      typeof (raw as { resolver?: unknown }).resolver === 'function'
+    );
+  }
+
+  /** The raw config source as currently exported (re-read so plain config mutations are seen). */
+  #rawConfigSource(): unknown {
+    return this.app.config.get<unknown>('durable', this.#rawConfig ?? {});
+  }
+
+  /**
+   * Resolve one raw config entry: a plain `defineConfig({...})` object, or a
+   * `configProvider.create(async (app) => ...)` object resolved with the app (so a config server
+   * or `@adonis-agora/config` can feed it). Validates with the library's `defineConfig`.
+   */
+  async #resolveConfig(raw: unknown): Promise<DurableConfig> {
+    const resolved = await configProvider.resolve<DurableConfig>(this.app, raw);
+    const input = (resolved !== null ? resolved : raw) as DurableConfig | undefined;
+    return defineConfig((input ?? {}) as DurableConfig);
+  }
+
+  async #ensureRegistered(): Promise<DurableConfig> {
+    if (this.#registered && this.#config) return this.#config;
+    if (!this.#configSetup) {
+      this.#configSetup = this.#resolveConfig(this.#rawConfig ?? this.#rawConfigSource()).then(
+        (config) => {
+          this.#applyRegister(config);
+          return config;
+        },
+      );
+    }
+    await this.#configSetup;
+    if (!this.#config) {
+      throw new Error('[@adonis-agora/durable] config/durable.ts could not be resolved');
+    }
+    return this.#config;
+  }
+
+  #currentConfig(): DurableConfig {
+    if (!this.#config) {
+      throw new Error('[@adonis-agora/durable] config/durable.ts has not been registered yet');
+    }
+    return this.#config;
+  }
+
+  #requireResources(): PreparedResources {
+    if (!this.#resources) {
+      throw new Error('[@adonis-agora/durable] durable resources have not been built yet');
+    }
+    return this.#resources;
+  }
+
+  #applyRegister(config: DurableConfig) {
+    if (this.#registered) return;
+    this.#registered = true;
+    this.#config = config;
     // Describe the selected drivers with the app's defaults resolved (the default Lucid
     // connection and its client), for telescope's Architecture page.
     describeStackUse(config, durableStackUses(config, this.app.config));
     const topology = config.topology ?? 'standalone';
     if (topology === 'tenant') {
       this.#registerTenantTopology(config as TenantConfig);
-    } else {
-      // A process that must not drive runs cannot host the loop that drives them.
-      if (config.drive === false && config.worker?.embedded) {
+      return;
+    }
+    // A process that must not drive runs cannot host the loop that drives them.
+    if (config.drive === false && config.worker?.embedded) {
+      throw new Error(
+        '@agora/durable: `drive: false` and `worker: { embedded: true }` contradict each other — the embedded worker loop drives runs in this process. Drop one: keep `drive: false` on web pods and run `node ace durable:work` elsewhere, or keep the embedded worker and remove `drive: false`.',
+      );
+    }
+    this.#drainTimeoutMs = config.worker?.drainTimeoutMs ?? config.drainTimeoutMs ?? 10_000;
+    this.#registerStoreTopology(topology);
+  }
+
+  /**
+   * Live config reload without a redeploy. With no argument, re-resolves the stored
+   * `config/durable.ts` source (a plain object or a `configProvider` from `@adonisjs/core`) and
+   * applies it atomically. Pass a config/configProvider to `reload(nextConfig)` instead.
+   *
+   * Everything config-dependent is built and validated before any swap: the selected store, its
+   * schema provisioning, transports/transportPool/on-demand transports, control plane, admission
+   * backend, declarative queues, engine timeouts/retention/tenancy/schedules, the embedded worker
+   * loop and app/steps registration on a replacement transport. A resolution/validation error or a
+   * failing driver factory rejects and the previous config/resources keep working. The
+   * `WorkflowEngine` singleton is updated in place, so app code holding it sees the new config.
+   *
+   * Boot-only wiring is refused with the previous config kept: `topology`, `namespace`,
+   * `instanceId`, `workflowsPath`, `stepsPath`, and `consoleCommands`. A `tenant` pod has no
+   * engine and cannot reload live; restart to change its config.
+   */
+  reload(nextConfig?: unknown): Promise<DurableConfig> {
+    const run = this.#reloadQueue.then(() => this.#performReload(nextConfig));
+    this.#reloadQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** `WorkflowEngine.reload(nextConfig?)` entry point. */
+  #reloadForEngine(nextConfig?: DurableConfig): Promise<DurableConfig> {
+    return this.reload(nextConfig);
+  }
+
+  #assertReloadable(current: DurableConfig, next: DurableConfig): 'standalone' | 'control-plane' {
+    const currentTopology = current.topology ?? 'standalone';
+    const nextTopology = next.topology ?? 'standalone';
+    if (currentTopology !== nextTopology) {
+      throw new Error(
+        `[@adonis-agora/durable] reload() cannot change topology from "${currentTopology}" to "${nextTopology}"; restart the app`,
+      );
+    }
+    if (nextTopology === 'tenant') {
+      throw new Error(
+        '[@adonis-agora/durable] reload() is not supported on the "tenant" topology (a tenant pod has no WorkflowEngine): restart the app to change its config',
+      );
+    }
+    const bootOnly = (
+      field: 'namespace' | 'instanceId' | 'workflowsPath' | 'stepsPath' | 'consoleCommands',
+    ) => {
+      const before = JSON.stringify(current[field] ?? null);
+      const after = JSON.stringify(next[field] ?? null);
+      if (before !== after) {
         throw new Error(
-          '@agora/durable: `drive: false` and `worker: { embedded: true }` contradict each other — the embedded worker loop drives runs in this process. Drop one: keep `drive: false` on web pods and run `node ace durable:work` elsewhere, or keep the embedded worker and remove `drive: false`.',
+          `[@adonis-agora/durable] reload() cannot change \`${field}\` (boot-only wiring); restart the app`,
         );
       }
-      this.#drainTimeoutMs = config.worker?.drainTimeoutMs ?? config.drainTimeoutMs ?? 10_000;
-      this.#registerStoreTopology(config, topology);
+    };
+    bootOnly('namespace');
+    bootOnly('instanceId');
+    bootOnly('workflowsPath');
+    bootOnly('stepsPath');
+    bootOnly('consoleCommands');
+    if (Boolean(current.worker?.embedded) !== Boolean(next.worker?.embedded)) {
+      throw new Error(
+        '[@adonis-agora/durable] reload() cannot change `worker.embedded` (boot-only wiring); restart the app',
+      );
+    }
+    if (next.drive === false && next.worker?.embedded) {
+      throw new Error(
+        '@agora/durable: `drive: false` and `worker: { embedded: true }` contradict each other — the embedded worker loop drives runs in this process. Drop one: keep `drive: false` on web pods and run `node ace durable:work` elsewhere, or keep the embedded worker and remove `drive: false`.',
+      );
+    }
+    return nextTopology;
+  }
+
+  async #performReload(nextInput?: unknown): Promise<DurableConfig> {
+    await this.#ensureRegistered();
+    const current = this.#currentConfig();
+    const source = nextInput !== undefined ? nextInput : this.#rawConfigSource();
+    const next = await this.#resolveConfig(source);
+    const topology = this.#assertReloadable(current, next);
+    this.#validateQueues(next);
+    // Validate lazy schedule entries before touching the live generation.
+    await resolveSchedules(next.schedules ?? []);
+
+    let resources: PreparedResources | undefined;
+    try {
+      resources = await this.#prepareStoreResources(next, topology);
+      const deps = this.#buildEngineDeps(next, topology, resources);
+
+      if (!this.#engine) {
+        // Engine not built yet: keep the validated config; the upcoming build will prepare its own
+        // resources from it. Close the preflight generation so no connections are left open.
+        await this.#closeResources(resources);
+        resources = undefined;
+        this.#config = next;
+        this.#drainTimeoutMs = next.worker?.drainTimeoutMs ?? next.drainTimeoutMs ?? 10_000;
+        return next;
+      }
+
+      const engine = this.#engine;
+      const previousResources = this.#resources;
+      const transportChanged =
+        !!previousResources && resources.transport !== previousResources.transport;
+      if (transportChanged && topology === 'standalone') {
+        // Re-register app/steps on the replacement transport before the swap so a scanning failure
+        // leaves the old generation serving.
+        await this.#registerSteps(next, resources.transport);
+      }
+      let nextResponder: RunRequestResponder | null = null;
+      if (transportChanged) {
+        nextResponder = await this.#createResponder(engine, resources.transport, next, topology);
+      }
+
+      // All fallible preparation is complete: swap the engine config and provider resources.
+      engine.applyReloadConfig(deps, next.queues ?? []);
+      this.#config = next;
+      this.#drainTimeoutMs = next.worker?.drainTimeoutMs ?? next.drainTimeoutMs ?? 10_000;
+      this.#adoptResources(resources);
+      const adopted = resources;
+      resources = undefined;
+
+      if (transportChanged) {
+        this.#responder?.stop();
+        this.#responder = null;
+        if (nextResponder) {
+          nextResponder.start();
+          this.#responder = nextResponder;
+        }
+      }
+      await this.#applyEmbeddedWorkerReload(next);
+      if (previousResources && previousResources !== adopted) {
+        await this.#closeResources(previousResources);
+      }
+      return next;
+    } catch (error) {
+      if (resources) await this.#closeResources(resources).catch(() => undefined);
+      throw error;
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // store topologies — standalone / control-plane
-  // ---------------------------------------------------------------------------
+  #validateQueues(config: DurableConfig) {
+    const queueNames = new Set<string>();
+    for (const queue of config.queues ?? []) {
+      if (queueNames.has(queue.name)) {
+        throw new Error(
+          `@agora/durable: config.queues declares the queue "${queue.name}" twice; give each queue one entry`,
+        );
+      }
+      queueNames.add(queue.name);
+    }
+  }
+
+  #adoptResources(resources: PreparedResources) {
+    this.#resources = resources;
+    this.#transport = resources.transport;
+    this.#pooledTransports = resources.pooledTransportList;
+    this.#controlPlane = resources.controlPlane;
+  }
+
+  async #closeResources(resources: PreparedResources): Promise<void> {
+    if (resources.closed) return;
+    resources.closed = true;
+    await resources.transport?.close?.().catch(() => undefined);
+    for (const pooled of resources.pooledTransportList.splice(0)) {
+      await pooled.close?.().catch(() => undefined);
+    }
+    if (
+      resources.controlPlane &&
+      (resources.controlPlane as unknown) !== (resources.transport as unknown)
+    ) {
+      await resources.controlPlane.close?.().catch(() => undefined);
+    }
+    await resources.wakeBus?.close().catch(() => undefined);
+    const admission = resources.admission as
+      | (AdmissionBackend & { close?: () => Promise<void> | void })
+      | null;
+    if (admission?.close) {
+      await Promise.resolve(admission.close()).catch(() => undefined);
+    }
+  }
+
+  /** Build one generation's config-dependent resources without mutating provider state. */
+  async #prepareStoreResources(
+    config: DurableConfig,
+    topology: 'standalone' | 'control-plane',
+  ): Promise<PreparedResources> {
+    this.#validateQueues(config);
+    const ctx: TransportContext & StoreContext & ControlPlaneContext & AdmissionContext = {
+      app: this.app,
+      ...(config.schema !== undefined ? { schema: config.schema } : {}),
+    };
+    const namespace = config.namespace ?? (topology === 'standalone' ? 'default' : undefined);
+    const environment = this.app.getEnvironment?.();
+    const oneOff = environment === 'console' || environment === 'repl';
+    const deferConsumers =
+      config.consumers === 'never' || ((config.consumers ?? 'auto') === 'auto' && oneOff);
+
+    let resources: PreparedResources | undefined;
+    let transport: PreparedTransport | undefined;
+    const pooledNamed: Array<{ id: string; transport: Transport }> = [];
+    const pooledList: PreparedTransport[] = [];
+    try {
+      const store = await this.#resolveStore(config, ctx, namespace);
+      transport = (await this.#resolveTransport(config, ctx)) as PreparedTransport;
+      // `transportPool`: extra transports built alongside the selected one, in failover order, so a
+      // step can pin them by name. Each gets the same consumer deferral and is closed on shutdown.
+      for (const name of config.transportPool ?? []) {
+        if (name === config.transport || pooledNamed.some((p) => p.id === name)) continue;
+        if (!config.transports?.[name]) {
+          throw new Error(
+            `@agora/durable: config.transportPool lists "${name}", but config.transports.${name} is not defined`,
+          );
+        }
+        const built = (await this.#resolveTransport(config, ctx, name)) as PreparedTransport;
+        pooledNamed.push({ id: name, transport: built });
+        pooledList.push(built);
+      }
+      if (deferConsumers) {
+        transport.deferConsumers?.();
+        for (const p of pooledNamed) p.transport.deferConsumers?.();
+      }
+      const bootBuilt = [
+        ...(config.transport ? [config.transport] : []),
+        ...pooledNamed.map((p) => p.id),
+      ];
+      const configured = Object.keys(config.transports ?? {});
+      const onDemandIds = configured.filter((name) => !bootBuilt.includes(name));
+      const logger = configured.length > 0 ? await this.#resolveLogger() : undefined;
+      const prepared: PreparedResources = {
+        config,
+        topology,
+        store,
+        transport,
+        pooledNamed,
+        pooledTransportList: pooledList,
+        controlPlane: null,
+        wakeBus: null,
+        admission: null,
+        queues: [...(config.queues ?? [])],
+        bootBuilt,
+        onDemandIds,
+        logger,
+        onDemandTransports: undefined,
+        closed: false,
+      };
+      resources = prepared;
+      prepared.onDemandTransports =
+        configured.length > 0
+          ? {
+              ids: onDemandIds,
+              describe: 'built on demand from config.transports',
+              hint: `Define it in \`transports\` in config/durable.ts (configured: ${
+                configured.map((name) => `"${name}"`).join(', ') || 'none'
+              }).`,
+              build: async (id) => {
+                const built = (await this.#resolveTransport(config, ctx, id)) as PreparedTransport;
+                if (prepared.closed || this.#shuttingDown) {
+                  await built.close?.().catch(() => undefined);
+                  throw new Error(
+                    `@agora/durable: transport "${id}" was built while ${
+                      prepared.closed ? 'reloading' : 'shutting down'
+                    }`,
+                  );
+                }
+                if (deferConsumers) built.deferConsumers?.();
+                prepared.pooledTransportList.push(built);
+                logger?.info(`[@adonis-agora/durable] transport "${id}" built on demand`);
+                return built;
+              },
+            }
+          : undefined;
+      const controlPlane = await this.#resolveControlPlane(config, ctx);
+      if (oneOff && config.consumers !== 'always') controlPlane?.deferSubscriptions?.();
+      prepared.controlPlane = controlPlane;
+      prepared.admission = await this.#resolveAdmission(config, ctx);
+      // Push wakeups, opt-in (`wakeups: 'push'`): without a control plane (whose `enqueued` message
+      // already does it), a Postgres store carries "there is work" between instances over
+      // LISTEN/NOTIFY. A one-off process only publishes. Hints only: the poll stays the backstop.
+      const wakeStore = store as StateStore & {
+        createWakeBus?: (o?: {
+          listen?: boolean;
+          onError?: (error: unknown) => void;
+          onConnect?: () => void;
+        }) => WakeBus | undefined;
+      };
+      if (config.wakeups === 'push' && !controlPlane && wakeStore.createWakeBus) {
+        const listen = !(oneOff && config.consumers !== 'always');
+        prepared.wakeBus =
+          wakeStore.createWakeBus({
+            listen,
+            // A listener outage is logged once, and its recovery once: the poll covers the gap.
+            ...(listen ? wakeBusLogHooks(await this.#resolveLogger()) : {}),
+          }) ?? null;
+      }
+      return prepared;
+    } catch (error) {
+      if (resources) await this.#closeResources(resources).catch(() => undefined);
+      else {
+        await transport?.close?.().catch(() => undefined);
+        for (const p of pooledList) await p.close?.().catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  /** Translate one resolved config + prepared resources into the engine's deps contract. */
+  #buildEngineDeps(
+    config: DurableConfig,
+    topology: 'standalone' | 'control-plane',
+    resources: PreparedResources,
+  ): WorkflowEngineDeps {
+    const accessor = (globalThis as Record<symbol, unknown>)[CONTEXT_ACCESSOR] as
+      | ContextAccessorLike
+      | undefined;
+    const otelTraceparent = (globalThis as Record<symbol, unknown>)[OTEL_TRACEPARENT] as
+      | (() => string | undefined)
+      | undefined;
+    const namespace = config.namespace ?? (topology === 'standalone' ? 'default' : undefined);
+    const { store, transport, controlPlane, wakeBus, admission, onDemandTransports, pooledNamed } =
+      resources;
+    return {
+      store,
+      // A named pool when the config names a transport, so `ctx.step(..., { transport: name })`
+      // resolves the selected one (and `transportPool`'s) by its config key.
+      ...(config.transport
+        ? { transports: [{ id: config.transport, transport }, ...pooledNamed] }
+        : { transport }),
+      ...(onDemandTransports ? { onDemandTransports } : {}),
+      ...(controlPlane ? { controlPlane } : {}),
+      ...(wakeBus ? { wakeBus } : {}),
+      ...(config.leaseMs !== undefined ? { leaseMs: config.leaseMs } : {}),
+      ...(config.instanceId ? { instanceId: config.instanceId } : {}),
+      ...(namespace !== undefined ? { namespace } : {}),
+      ...(config.maxRecoveryAttempts !== undefined
+        ? { maxRecoveryAttempts: config.maxRecoveryAttempts }
+        : {}),
+      ...(config.unregisteredWorkflowGraceMs !== undefined
+        ? { unregisteredWorkflowGraceMs: config.unregisteredWorkflowGraceMs }
+        : {}),
+      ...(config.compensationRetries !== undefined
+        ? { compensationRetries: config.compensationRetries }
+        : {}),
+      ...(config.compensationTimeoutMs !== undefined
+        ? { compensationTimeoutMs: config.compensationTimeoutMs }
+        : {}),
+      ...(config.retention !== undefined ? { retention: parseRetention(config.retention) } : {}),
+      ...(config.retention?.policies?.length
+        ? {
+            retentionPolicies: config.retention.policies.map((p) => {
+              if (p.maxAge === undefined && p.maxCount === undefined) {
+                throw new Error(
+                  '@agora/durable: each retention policy must set maxAge and/or maxCount',
+                );
+              }
+              if (p.maxCount !== undefined && !(Number.isInteger(p.maxCount) && p.maxCount >= 0)) {
+                throw new Error(
+                  `@agora/durable: retention policy maxCount must be a non-negative integer (got ${String(p.maxCount)})`,
+                );
+              }
+              return {
+                statuses: p.statuses,
+                ...(p.maxAge !== undefined ? { maxAgeMs: parseDuration(p.maxAge) } : {}),
+                ...(p.maxCount !== undefined ? { maxCount: p.maxCount } : {}),
+                scope: p.scope,
+              };
+            }),
+          }
+        : {}),
+      ...(config.persistedSchedules ? { persistedSchedules: true } : {}),
+      ...(config.stalledAfter !== undefined
+        ? { stalledAfterMs: parseDuration(config.stalledAfter) }
+        : {}),
+      ...(admission ? { admission } : {}),
+      ...(config.deadLetterWorkflow !== undefined
+        ? { deadLetterWorkflow: config.deadLetterWorkflow }
+        : {}),
+      ...(config.webhookUrl ? { webhookUrl: config.webhookUrl } : {}),
+      ...(config.trackStepStart !== undefined ? { trackStepStart: config.trackStepStart } : {}),
+      ...(config.remoteRedispatchMs !== undefined
+        ? { remoteRedispatchMs: config.remoteRedispatchMs }
+        : {}),
+      ...(config.remoteRedispatchMax !== undefined
+        ? { remoteRedispatchMax: config.remoteRedispatchMax }
+        : {}),
+      ...(config.lostStepRecoveryMs !== undefined
+        ? { lostStepRecoveryMs: config.lostStepRecoveryMs }
+        : {}),
+      ...(config.remoteAdvanceSilenceMs !== undefined
+        ? { remoteAdvanceSilenceMs: config.remoteAdvanceSilenceMs }
+        : {}),
+      ...(config.waitForRunPollMs !== undefined
+        ? { waitForRunPollMs: config.waitForRunPollMs }
+        : {}),
+      ...(config.remoteResultPollMs !== undefined
+        ? { remoteResultPollMs: config.remoteResultPollMs }
+        : {}),
+      ...(config.timerBatchSize !== undefined ? { timerBatchSize: config.timerBatchSize } : {}),
+      ...(config.stickyRuns !== undefined ? { stickyRuns: config.stickyRuns } : {}),
+      ...(config.stickyIdleMs !== undefined ? { stickyIdleMs: config.stickyIdleMs } : {}),
+      ...(config.routeReplies !== undefined ? { routeReplies: config.routeReplies } : {}),
+      ...(config.eventBufferTtl !== undefined
+        ? { eventBufferTtlMs: parseDuration(config.eventBufferTtl) }
+        : {}),
+      ...(config.reconcileMs !== undefined ? { reconcileMs: config.reconcileMs } : {}),
+      ...(config.blockedPollMs !== undefined ? { blockedPollMs: config.blockedPollMs } : {}),
+      ...(config.timerWakeHorizonMs !== undefined
+        ? { timerWakeHorizonMs: config.timerWakeHorizonMs }
+        : {}),
+      ...(config.runDispatcher
+        ? { runDispatcher: config.runDispatcher }
+        : topology === 'control-plane' || config.drive === false
+          ? { runDispatcher: NOOP_RUN_DISPATCHER }
+          : {}),
+      ...(accessor ? { context: () => accessor.get() } : {}),
+      ...(config.tenancy !== false ? { tenancy: contextEngineTenancy(config.tenancy) } : {}),
+      ...(config.traceparent
+        ? { traceparent: config.traceparent }
+        : otelTraceparent
+          ? { traceparent: otelTraceparent }
+          : {}),
+    };
+  }
 
   /** Bind the store-backed engine, its {@link StoreRunGateway}, and (P4-capable transports) the
    *  operator-side {@link RunRequestResponder}. Shared by `standalone` and `control-plane`. */
-  #registerStoreTopology(config: DurableConfig, topology: 'standalone' | 'control-plane') {
+  #registerStoreTopology(topology: 'standalone' | 'control-plane') {
     // The active RunGateway = the store-backed gateway wrapping the local engine (design §8).
     this.app.container.singleton(DURABLE_RUN_GATEWAY, async () => {
       const engine = await this.app.container.make(WorkflowEngine);
@@ -219,21 +758,12 @@ export default class DurableProvider {
       DURABLE_RUN_REQUEST_RESPONDER,
       async (): Promise<RunRequestResponder | null> => {
         const engine = await this.app.container.make(WorkflowEngine);
-        const transport = this.#transport;
-        if (!hasResponderCapability(transport)) return null;
-        const gateway = await this.app.container.make(DURABLE_RUN_GATEWAY);
-        const verifyOption = (config as ControlPlaneConfig).verifyTenant;
-        // Classes (and lazy-imported ones) are built through the container, so `@inject()` works.
-        const verifyTenant = verifyOption
-          ? resolveTenantVerifier(verifyOption, (Class) => this.app.container.make(Class))
-          : undefined;
-        return new RunRequestResponder(transport, gateway, {
-          ...(verifyTenant ? { verifyTenant } : {}),
-          // Only an explicit control plane is a tenant deployment; a standalone app boots quietly.
-          warnWithoutVerifier: topology === 'control-plane',
-          // Republish the engine's lifecycle events, scoped by namespace, so tenants can live-tail.
-          subscribeEngineEvents: (listener) => engine.subscribe(listener),
-        });
+        return this.#createResponder(
+          engine,
+          this.#requireResources().transport,
+          this.#currentConfig(),
+          topology,
+        );
       },
     );
 
@@ -243,296 +773,81 @@ export default class DurableProvider {
     // an in-process one doesn't, so the panel degrades to diagnostics-only — no special-casing needed here.
     this.app.container.singleton(DURABLE_TRANSPORT, async (): Promise<Transport> => {
       await this.app.container.make(WorkflowEngine);
-      // Non-null after the engine factory ran; `#resolveTransport` always yields a transport (in-memory
-      // default when none is configured).
-      return this.#transport as Transport;
+      return this.#requireResources().transport as Transport;
     });
 
     // Register the engine LAST: a naive/legacy container double (see durable_provider.spec) captures a
     // SINGLE factory, overwritten on each singleton() call, so binding WorkflowEngine last keeps
     // make(WorkflowEngine) resolving the engine. The real AdonisJS container is key-aware — order is
     // irrelevant there; this only shields the test double.
-    this.#registerEngine(config, topology);
+    this.#registerEngine(topology);
   }
 
-  /** Bind the store-backed {@link WorkflowEngine} singleton (today's build), applying the topology's run
+  /** Build the operator-side responder for a transport/config generation. */
+  async #createResponder(
+    engine: WorkflowEngine,
+    transport: PreparedTransport | null,
+    config: DurableConfig,
+    topology: 'standalone' | 'control-plane',
+  ): Promise<RunRequestResponder | null> {
+    if (!hasResponderCapability(transport)) return null;
+    const gateway = await this.app.container.make(DURABLE_RUN_GATEWAY);
+    const verifyOption = (config as ControlPlaneConfig).verifyTenant;
+    // Classes (and lazy-imported ones) are built through the container, so `@inject()` works.
+    const verifyTenant = verifyOption
+      ? resolveTenantVerifier(verifyOption, (Class) => this.app.container.make(Class))
+      : undefined;
+    return new RunRequestResponder(transport, gateway, {
+      ...(verifyTenant ? { verifyTenant } : {}),
+      // Only an explicit control plane is a tenant deployment; a standalone app boots quietly.
+      warnWithoutVerifier: topology === 'control-plane',
+      // Republish the engine's lifecycle events, scoped by namespace, so tenants can live-tail.
+      subscribeEngineEvents: (listener) => engine.subscribe(listener),
+    });
+  }
+
+  /** Bind the store-backed {@link WorkflowEngine} singleton, applying the topology's run
    *  dispatcher default: `control-plane` gets the no-op dispatcher (pure coordinator); `standalone`
    *  keeps the engine's in-process default (embedded worker). An explicit `config.runDispatcher` wins. */
-  #registerEngine(config: DurableConfig, topology: 'standalone' | 'control-plane') {
+  #registerEngine(topology: 'standalone' | 'control-plane') {
     this.app.container.singleton(WorkflowEngine, async () => {
-      const accessor = (globalThis as Record<symbol, unknown>)[CONTEXT_ACCESSOR] as
-        | ContextAccessorLike
-        | undefined;
-      const otelTraceparent = (globalThis as Record<symbol, unknown>)[OTEL_TRACEPARENT] as
-        | (() => string | undefined)
-        | undefined;
-
-      const ctx: TransportContext & StoreContext & ControlPlaneContext & AdmissionContext = {
-        app: this.app,
-        ...(config.schema !== undefined ? { schema: config.schema } : {}),
-      };
-      // An absent namespace is the default pool on a standalone engine, and the operator (every pool)
-      // only on a control plane: a standalone process sharing a store with other pools must never
-      // drive their runs.
-      const namespace = config.namespace ?? (topology === 'standalone' ? 'default' : undefined);
-      const store = await this.#resolveStore(config, ctx, namespace);
-      const transport = await this.#resolveTransport(config, ctx);
-      // `transportPool`: extra transports built alongside the selected one, in failover order, so a
-      // step can pin them by name. Each gets the same consumer deferral below and is closed on shutdown.
-      const pooled: Array<{ id: string; transport: Transport }> = [];
-      for (const name of config.transportPool ?? []) {
-        if (name === config.transport || pooled.some((p) => p.id === name)) continue;
-        if (!config.transports?.[name]) {
-          throw new Error(
-            `@agora/durable: config.transportPool lists "${name}", but config.transports.${name} is not defined`,
+      const config = this.#currentConfig();
+      const resources = await this.#prepareStoreResources(config, topology);
+      try {
+        const deps = this.#buildEngineDeps(config, topology, resources);
+        const engine = new WorkflowEngine(deps);
+        // Declarative flow-control queues (`config.queues`): the same registerQueue a caller would make.
+        this.#validateQueues(config);
+        for (const queue of config.queues ?? []) engine.registerQueue(queue);
+        this.#adoptResources(resources);
+        this.#engine = engine;
+        engine.bindReload((next) => this.#reloadForEngine(next));
+        const { onDemandIds, logger } = resources;
+        if (onDemandIds.length > 0 && logger) {
+          // Steps dispatched on a transport built on demand before a restart still wait for results on
+          // it: build the ones a pending step names now, whether or not a run pins them again.
+          const pending = await engine.buildPendingTransports();
+          for (const { id, error } of pending.failed) {
+            logger.error(
+              `[@adonis-agora/durable] transport "${id}" has pending steps but failed to build (${
+                error instanceof Error ? error.message : String(error)
+              }); it is built again when a step pins it`,
+            );
+          }
+          logger.info(
+            `[@adonis-agora/durable] ${describeTransports({
+              boot: resources.bootBuilt,
+              pending: pending.built,
+              onDemand: onDemandIds.filter((id) => !pending.built.includes(id)),
+              recordsPending: pending.supported,
+            })}`,
           );
         }
-        pooled.push({ id: name, transport: await this.#resolveTransport(config, ctx, name) });
+        return engine;
+      } catch (error) {
+        await this.#closeResources(resources).catch(() => undefined);
+        throw error;
       }
-      this.#pooledTransports = pooled.map((p) => p.transport);
-      // Console/REPL processes must not become broker consumers (`consumers: 'auto'`, the default):
-      // a one-off `node ace` process that subscribes competes with the worker fleet for point-to-point
-      // jobs — it claims steps it dies with, steals results addressed to the real engine, and a boot
-      // command with queued jobs never exits (the burst-drain loop keeps feeding it). Deferring keeps
-      // such a process a pure producer; `durable:work` re-enables consumption for itself via
-      // `engine.startConsumers()`. Web/test processes keep today's eager behavior, as does
-      // `consumers: 'always'`, while `consumers: 'never'` defers unconditionally — a pure producer
-      // in every environment. Transports without `deferConsumers` (in-process) are unaffected.
-      // Optional call: naive test doubles of ApplicationService may not carry getEnvironment.
-      const environment = this.app.getEnvironment?.();
-      const oneOff = environment === 'console' || environment === 'repl';
-      const deferConsumers =
-        config.consumers === 'never' || ((config.consumers ?? 'auto') === 'auto' && oneOff);
-      if (deferConsumers) {
-        transport.deferConsumers?.();
-        for (const p of pooled) p.transport.deferConsumers?.();
-      }
-      // The rest of `transports` is built on demand: the first time a step pins one, it is built
-      // with the same treatment as the pool above (deferral here; namespace, handlers and consumer
-      // start by the engine) and joins the pool after it, so unpinned steps keep their failover order.
-      const bootBuilt = [
-        ...(config.transport ? [config.transport] : []),
-        ...pooled.map((p) => p.id),
-      ];
-      const configured = Object.keys(config.transports ?? {});
-      const onDemandIds = configured.filter((name) => !bootBuilt.includes(name));
-      // Passed whenever `transports` is configured, even with every entry built at boot, so a pin to
-      // an unknown name fails naming the configured ones.
-      const logger = configured.length > 0 ? await this.#resolveLogger() : undefined;
-      const onDemandTransports: OnDemandTransports | undefined =
-        configured.length > 0
-          ? {
-              ids: onDemandIds,
-              describe: 'built on demand from config.transports',
-              hint: `Define it in \`transports\` in config/durable.ts (configured: ${
-                configured.map((name) => `"${name}"`).join(', ') || 'none'
-              }).`,
-              build: async (id) => {
-                const built = (await this.#resolveTransport(config, ctx, id)) as Transport & {
-                  close?: () => Promise<void>;
-                };
-                if (this.#shuttingDown) {
-                  await built.close?.();
-                  throw new Error(
-                    `@agora/durable: transport "${id}" was built while shutting down`,
-                  );
-                }
-                if (deferConsumers) built.deferConsumers?.();
-                this.#pooledTransports.push(built);
-                logger?.info(`[@adonis-agora/durable] transport "${id}" built on demand`);
-                return built;
-              },
-            }
-          : undefined;
-      // Hold the transport so `shutdown()` can release broker workers/connections cleanly.
-      this.#transport = transport;
-      const controlPlane = await this.#resolveControlPlane(config, ctx);
-      // Hold the control plane so `shutdown()` can tear down its subscriber connection cleanly.
-      this.#controlPlane = controlPlane;
-      // Like the consumers above: a console/REPL process (an ace command) publishes on the control
-      // plane but does not subscribe — a subscriber connection it opens would keep the command from
-      // exiting. `durable:work` subscribes when its loop starts (`engine.startConsumers()`).
-      if (oneOff && config.consumers !== 'always') controlPlane?.deferSubscriptions?.();
-      const admission = await this.#resolveAdmission(config, ctx);
-      // Push wakeups, opt-in (`wakeups: 'push'`): without a control plane (whose `enqueued` message
-      // already does it), a Postgres store carries "there is work" between instances over
-      // LISTEN/NOTIFY. A one-off process only publishes. Hints only: the poll stays the backstop.
-      const listen = !(oneOff && config.consumers !== 'always');
-      const wakeStore = store as StateStore & {
-        createWakeBus?: (o?: {
-          listen?: boolean;
-          onError?: (error: unknown) => void;
-          onConnect?: () => void;
-        }) => WakeBus | undefined;
-      };
-      const wakeBus =
-        config.wakeups === 'push' && !controlPlane && wakeStore.createWakeBus
-          ? wakeStore.createWakeBus({
-              listen,
-              // A listener outage is logged once, and its recovery once: the poll covers the gap.
-              ...(listen ? wakeBusLogHooks(await this.#resolveLogger()) : {}),
-            })
-          : undefined;
-      this.#wakeBus = wakeBus ?? null;
-
-      const deps: WorkflowEngineDeps = {
-        store,
-        // A named pool when the config names a transport, so `ctx.step(..., { transport: name })`
-        // resolves the selected one (and `transportPool`'s) by its config key.
-        ...(config.transport
-          ? { transports: [{ id: config.transport, transport }, ...pooled] }
-          : { transport }),
-        ...(onDemandTransports ? { onDemandTransports } : {}),
-        ...(controlPlane ? { controlPlane } : {}),
-        ...(wakeBus ? { wakeBus } : {}),
-        ...(config.leaseMs !== undefined ? { leaseMs: config.leaseMs } : {}),
-        ...(config.instanceId ? { instanceId: config.instanceId } : {}),
-        ...(namespace !== undefined ? { namespace } : {}),
-        ...(config.maxRecoveryAttempts !== undefined
-          ? { maxRecoveryAttempts: config.maxRecoveryAttempts }
-          : {}),
-        ...(config.unregisteredWorkflowGraceMs !== undefined
-          ? { unregisteredWorkflowGraceMs: config.unregisteredWorkflowGraceMs }
-          : {}),
-        ...(config.compensationRetries !== undefined
-          ? { compensationRetries: config.compensationRetries }
-          : {}),
-        ...(config.compensationTimeoutMs !== undefined
-          ? { compensationTimeoutMs: config.compensationTimeoutMs }
-          : {}),
-        ...(config.retention !== undefined ? { retention: parseRetention(config.retention) } : {}),
-        ...(config.retention?.policies?.length
-          ? {
-              retentionPolicies: config.retention.policies.map((p) => {
-                if (p.maxAge === undefined && p.maxCount === undefined) {
-                  throw new Error(
-                    '@agora/durable: each retention policy must set maxAge and/or maxCount',
-                  );
-                }
-                if (
-                  p.maxCount !== undefined &&
-                  !(Number.isInteger(p.maxCount) && p.maxCount >= 0)
-                ) {
-                  throw new Error(
-                    `@agora/durable: retention policy maxCount must be a non-negative integer (got ${String(p.maxCount)})`,
-                  );
-                }
-                return {
-                  statuses: p.statuses,
-                  ...(p.maxAge !== undefined ? { maxAgeMs: parseDuration(p.maxAge) } : {}),
-                  ...(p.maxCount !== undefined ? { maxCount: p.maxCount } : {}),
-                  scope: p.scope,
-                };
-              }),
-            }
-          : {}),
-        ...(config.persistedSchedules ? { persistedSchedules: true } : {}),
-        ...(config.stalledAfter !== undefined
-          ? { stalledAfterMs: parseDuration(config.stalledAfter) }
-          : {}),
-        // Fleet-wide flow control: the configured admission backend replaces the engine's in-process
-        // default, so `{ queue }` caps count across every replica instead of per pod.
-        ...(admission ? { admission } : {}),
-        ...(config.deadLetterWorkflow !== undefined
-          ? { deadLetterWorkflow: config.deadLetterWorkflow }
-          : {}),
-        // Public callback URL builder for `ctx.webhook()` tokens.
-        ...(config.webhookUrl ? { webhookUrl: config.webhookUrl } : {}),
-        ...(config.trackStepStart !== undefined ? { trackStepStart: config.trackStepStart } : {}),
-        // The store-driven lost-dispatch net (see BaseDurableConfig.remoteRedispatchMs) — off by
-        // default, since re-dispatch can double-run a step whose original job is merely slow.
-        ...(config.remoteRedispatchMs !== undefined
-          ? { remoteRedispatchMs: config.remoteRedispatchMs }
-          : {}),
-        ...(config.remoteRedispatchMax !== undefined
-          ? { remoteRedispatchMax: config.remoteRedispatchMax }
-          : {}),
-        // The evidence-gated lost-step recovery (see BaseDurableConfig.lostStepRecoveryMs) — on by
-        // default in the engine; `0` turns it off.
-        ...(config.lostStepRecoveryMs !== undefined
-          ? { lostStepRecoveryMs: config.lostStepRecoveryMs }
-          : {}),
-        // Liveness window of a remote workflow turn (see BaseDurableConfig.remoteAdvanceSilenceMs).
-        ...(config.remoteAdvanceSilenceMs !== undefined
-          ? { remoteAdvanceSilenceMs: config.remoteAdvanceSilenceMs }
-          : {}),
-        ...(config.waitForRunPollMs !== undefined
-          ? { waitForRunPollMs: config.waitForRunPollMs }
-          : {}),
-        ...(config.remoteResultPollMs !== undefined
-          ? { remoteResultPollMs: config.remoteResultPollMs }
-          : {}),
-        ...(config.timerBatchSize !== undefined ? { timerBatchSize: config.timerBatchSize } : {}),
-        ...(config.stickyRuns !== undefined ? { stickyRuns: config.stickyRuns } : {}),
-        ...(config.stickyIdleMs !== undefined ? { stickyIdleMs: config.stickyIdleMs } : {}),
-        ...(config.routeReplies !== undefined ? { routeReplies: config.routeReplies } : {}),
-        ...(config.eventBufferTtl !== undefined
-          ? { eventBufferTtlMs: parseDuration(config.eventBufferTtl) }
-          : {}),
-        // Engine tuning; the engine guards the values (non-finite/out-of-range → its default).
-        ...(config.reconcileMs !== undefined ? { reconcileMs: config.reconcileMs } : {}),
-        ...(config.blockedPollMs !== undefined ? { blockedPollMs: config.blockedPollMs } : {}),
-        ...(config.timerWakeHorizonMs !== undefined
-          ? { timerWakeHorizonMs: config.timerWakeHorizonMs }
-          : {}),
-        // Where a freshly-started run executes: explicit config wins; else `control-plane` and a
-        // `drive: false` process leave it pending for a driving instance's poll (no inline execution),
-        // and `standalone` uses the engine's in-process default.
-        ...(config.runDispatcher
-          ? { runDispatcher: config.runDispatcher }
-          : topology === 'control-plane' || config.drive === false
-            ? { runDispatcher: NOOP_RUN_DISPATCHER }
-            : {}),
-        // Best-effort context propagation from @adonis-agora/context (no hard dep): pass the opaque
-        // carrier through verbatim. The carrier is producer-owned and shape-opaque; the worker's
-        // scope slot round-trips the whole snapshot via Context.run, so no field-picking is needed.
-        ...(accessor ? { context: () => accessor.get() } : {}),
-        // Tenancy (off unless config/context.ts or `tenancy` turns it on): which tenant's runs an
-        // app-facing call sees, and the tenant a resumed run gets back.
-        ...(config.tenancy !== false ? { tenancy: contextEngineTenancy(config.tenancy) } : {}),
-        // Trace continuation on dispatched remote tasks. An explicit `config.traceparent` wins;
-        // otherwise best-effort from @adonis-agora/diagnostics/otel's global slot (no hard dep).
-        ...(config.traceparent
-          ? { traceparent: config.traceparent }
-          : otelTraceparent
-            ? { traceparent: otelTraceparent }
-            : {}),
-      };
-
-      const engine = new WorkflowEngine(deps);
-      // Declarative flow-control queues (`config.queues`): the same registerQueue a caller would make.
-      const queueNames = new Set<string>();
-      for (const queue of config.queues ?? []) {
-        if (queueNames.has(queue.name)) {
-          throw new Error(
-            `@agora/durable: config.queues declares the queue "${queue.name}" twice; give each queue one entry`,
-          );
-        }
-        queueNames.add(queue.name);
-        engine.registerQueue(queue);
-      }
-      this.#engine = engine;
-      if (onDemandIds.length > 0 && logger) {
-        // Steps dispatched on a transport built on demand before a restart still wait for results on
-        // it: build the ones a pending step names now, whether or not a run pins them again.
-        const pending = await engine.buildPendingTransports();
-        for (const { id, error } of pending.failed) {
-          logger.error(
-            `[@adonis-agora/durable] transport "${id}" has pending steps but failed to build (${
-              error instanceof Error ? error.message : String(error)
-            }); it is built again when a step pins it`,
-          );
-        }
-        logger.info(
-          `[@adonis-agora/durable] ${describeTransports({
-            boot: bootBuilt,
-            pending: pending.built,
-            onDemand: onDemandIds.filter((id) => !pending.built.includes(id)),
-            recordsPending: pending.supported,
-          })}`,
-        );
-      }
-      return engine;
     });
   }
 
@@ -714,7 +1029,8 @@ export default class DurableProvider {
     // close — and the command would never exit (`@adonisjs/queue` 0.7 stopped resolving its own manager
     // in warmup for the same reason). Everything stays bound and lazily resolvable on demand.
     if (this.#isWarmup()) return;
-    const config = this.app.config.get<DurableConfig>('durable', {});
+    await this.#ensureRegistered();
+    const config = this.#currentConfig();
     const topology = config.topology ?? 'standalone';
     if (topology === 'tenant') {
       // A web pod with no partition (none set, none from authkit-client) fails its boot here, naming
@@ -764,9 +1080,10 @@ export default class DurableProvider {
         MESSAGE_KEY_PATH,
         messageKeyRoute(
           async () =>
-            (await this.app.container
+            this.#responder ??
+            ((await this.app.container
               .make(DURABLE_RUN_REQUEST_RESPONDER)
-              .catch(() => null)) as RunRequestResponder | null,
+              .catch(() => null)) as RunRequestResponder | null),
         ) as never,
       );
     });
@@ -870,6 +1187,40 @@ export default class DurableProvider {
     }
   }
 
+  /** Stop and await the embedded worker loop (if one is running). */
+  async #stopEmbeddedLoop(): Promise<void> {
+    const stop = this.#stopEmbeddedWorker;
+    this.#stopEmbeddedWorker = null;
+    this.#embeddedWorkerLive = undefined;
+    stop?.();
+    const loop = this.#embeddedWorkerLoop;
+    this.#embeddedWorkerLoop = null;
+    await loop;
+  }
+
+  /**
+   * Apply reloaded worker/schedules config: a running embedded loop picks the new interval and
+   * schedule set up live (stopping it would drain the engine for good); when no loop is running and
+   * the config turns one on after ready(), start it now.
+   */
+  async #applyEmbeddedWorkerReload(config: DurableConfig): Promise<void> {
+    if (this.#embeddedWorkerLoop !== null && this.#embeddedWorkerLive) {
+      const engine = await this.app.container.make(WorkflowEngine);
+      const schedules = mergeSchedules(
+        await resolveSchedules(config.schedules ?? []),
+        engine.discoveredSchedules,
+      );
+      this.#embeddedWorkerLive.intervalMs = config.worker?.intervalMs ?? 1000;
+      this.#embeddedWorkerLive.maxIdleIntervalMs = config.worker?.maxIdleIntervalMs;
+      this.#embeddedWorkerLive.schedules = schedules;
+      return;
+    }
+    if (this.#ready) {
+      const topology = config.topology ?? 'standalone';
+      if (topology !== 'tenant') await this.#startEmbeddedWorker(config);
+    }
+  }
+
   /**
    * Start the opt-in embedded worker loop (`config.worker.embedded`) inside THIS process, so an app
    * whose only background work is a cadence ships one image and one process instead of a second
@@ -906,6 +1257,12 @@ export default class DurableProvider {
       stop = resolve;
     });
     this.#stopEmbeddedWorker = stop;
+    const live = {
+      intervalMs: config.worker.intervalMs ?? 1000,
+      maxIdleIntervalMs: config.worker.maxIdleIntervalMs,
+      schedules,
+    };
+    this.#embeddedWorkerLive = live;
 
     logger.info(
       `durable: embedded worker started (interval ${config.worker.intervalMs ?? 1000}ms, ${schedules.length} schedule(s))`,
@@ -918,6 +1275,7 @@ export default class DurableProvider {
       drainTimeoutMs: this.#drainTimeoutMs,
       stopSignal,
       schedules,
+      live: () => live,
       logger,
     }).catch((error: unknown) => {
       // `runWorkerLoop` collects per-phase errors itself, so reaching here means the loop died
@@ -1163,10 +1521,13 @@ export default class DurableProvider {
    * build-time barrel (`@adonis-agora/durable/hooks/steps`), falling back to a runtime directory scan.
    * A transport that can't serve handlers (no `handle`) is skipped.
    */
-  async #registerSteps(config: DurableConfig) {
+  async #registerSteps(
+    config: DurableConfig,
+    transport: (Transport & Partial<StepServer>) | null = this.#transport,
+  ) {
     const stepRoots = discoveryRoots(config.stepsPath, 'app/steps');
     if (stepRoots.length === 0) return;
-    const server = this.#transport as (Transport & Partial<StepServer>) | null;
+    const server = transport as (Transport & Partial<StepServer>) | null;
     if (!server || typeof server.handle !== 'function') return;
     // Same container factory as `app/workflows`: a class whose `@Step` methods use constructor-
     // injected services (an `app/steps` class, or a workflow class serving its own steps) gets them.
@@ -1305,6 +1666,8 @@ export default class DurableProvider {
    */
   async ready() {
     if (this.#isWarmup()) return;
+    this.#ready = true;
+    await this.#ensureRegistered();
     // The console channel opens once booted, where the app answers: the web server (and tests).
     // A console/REPL process (an ace command) does not subscribe; `durable:work` opens it when its
     // loop starts (see `startConsoleChannelWithWorker`).
@@ -1312,7 +1675,7 @@ export default class DurableProvider {
     if (environment !== 'console' && environment !== 'repl') {
       await this.#startConsoleCommands?.();
     }
-    const config = this.app.config.get<DurableConfig>('durable', {});
+    const config = this.#currentConfig();
     const topology = config.topology ?? 'standalone';
     if (topology === 'tenant') {
       // The control plane records this pod's runs; the pod records only what happens inside a
@@ -1353,10 +1716,7 @@ export default class DurableProvider {
     // The embedded loop goes first and is AWAITED: it drains in-flight executions, and a tick
     // still running would otherwise find the transport closed underneath it a few lines below.
     const embedded = this.#embeddedWorkerLoop !== null;
-    this.#stopEmbeddedWorker?.();
-    this.#stopEmbeddedWorker = null;
-    await this.#embeddedWorkerLoop;
-    this.#embeddedWorkerLoop = null;
+    await this.#stopEmbeddedLoop();
     // Every store-backed process drains, not only one running the embedded loop: a web process with
     // the in-process dispatcher may be mid-turn, and closing the transport under that turn strands
     // it until its lease expires. The embedded loop already drained (within the same budget), so it
@@ -1380,15 +1740,18 @@ export default class DurableProvider {
     this.#detachEventTriggers?.();
     this.#detachEventTriggers = undefined;
     // Release the transport's broker workers / queues / connections so a deploy hands off cleanly.
-    await this.#transport?.close?.();
+    if (this.#resources) {
+      await this.#closeResources(this.#resources);
+      this.#resources = null;
+    } else {
+      await this.#transport?.close?.();
+      for (const pooled of this.#pooledTransports.splice(0)) await pooled.close?.();
+      await this.#controlPlane?.close?.();
+    }
     this.#transport = null;
-    for (const pooled of this.#pooledTransports.splice(0)) await pooled.close?.();
+    this.#pooledTransports = [];
     this.#tenantTransportPromise = null;
-    // Tear down the control plane's subscriber connection (Redis pub/sub) on the way out.
-    await this.#controlPlane?.close?.();
     this.#controlPlane = null;
-    await this.#wakeBus?.close().catch(() => undefined);
-    this.#wakeBus = null;
   }
 }
 

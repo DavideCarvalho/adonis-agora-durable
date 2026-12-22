@@ -1,5 +1,11 @@
 # @adonis-agora/durable-eslint-plugin
 
+## 1.0.4
+
+### Patch Changes
+
+- fix(deps): update typescript-eslint monorepo to v8.76.0 ([#695](https://github.com/DavideCarvalho/adonis-agora-durable/issues/695))
+
 ## 1.0.3
 
 ### Patch Changes

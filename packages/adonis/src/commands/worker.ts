@@ -260,6 +260,16 @@ export interface WorkerLoopOptions {
   /** Recurring schedules to fire each tick (the 5th phase). See {@link TickOptions.schedules}. */
   schedules?: readonly ScheduledWorkflow[];
   /**
+   * Optional live overrides read before each tick/wait (the embedded worker uses it to apply config
+   * reloads for interval/schedules/maxIdle without stopping the loop, since stopping drains the
+   * engine).
+   */
+  live?: () => {
+    intervalMs?: number;
+    maxIdleIntervalMs?: number | undefined;
+    schedules?: readonly ScheduledWorkflow[] | undefined;
+  };
+  /**
    * The longest wait (ms) between two ticks while the worker is idle. After a tick that found
    * nothing to do the wait doubles from `intervalMs` up to this, and goes back to `intervalMs` as soon
    * as there is work. It never outlasts a known due time (the next timer, wake request or schedule
@@ -298,6 +308,17 @@ export async function runWorkerLoop(
   options: WorkerLoopOptions,
 ): Promise<number> {
   const sleep = options.sleep ?? realSleep;
+  let currentInterval = options.intervalMs;
+  let currentMaxIdle = options.maxIdleIntervalMs;
+  let currentSchedules = options.schedules;
+  const syncLive = () => {
+    const live = options.live?.();
+    if (!live) return;
+    if (live.intervalMs !== undefined) currentInterval = live.intervalMs;
+    if ('maxIdleIntervalMs' in live) currentMaxIdle = live.maxIdleIntervalMs;
+    if ('schedules' in live) currentSchedules = live.schedules;
+  };
+  syncLive();
   // THIS process is a worker: flush consumer subscriptions a deferred transport parked at boot
   // (see Transport.deferConsumers) — without this, a worker booted in a console environment would
   // poll the store but never claim broker jobs.
@@ -321,28 +342,27 @@ export async function runWorkerLoop(
     (t as { unref?: () => void }).unref?.();
   });
   // Idle backoff: `wait` grows while ticks find nothing, and a wake-up ends the current wait.
-  // With push wakeups opted in, the poll is only the safety net: it backs off further by default.
-  const maxIdle =
-    options.maxIdleIntervalMs ??
-    (engine.pushWakeups ? PUSH_MAX_IDLE_INTERVAL_MS : DEFAULT_MAX_IDLE_INTERVAL_MS);
-  const backoff = maxIdle > options.intervalMs && engine.idleBackoffSupported;
-  let wait = options.intervalMs;
+  let wait = currentInterval;
   let activity = false;
   let wake: (() => void) | undefined;
-  const unsubscribe = backoff
-    ? engine.onIdleWake((reason) => {
-        activity = true;
-        // `activity` ends only a wait longer than the regular tick; `work` ends any wait.
-        if (reason === 'work' || wait > options.intervalMs) wake?.();
-      })
-    : undefined;
+  const unsubscribe = engine.onIdleWake((reason) => {
+    activity = true;
+    // `activity` ends only a wait longer than the regular tick; `work` ends any wait.
+    if (reason === 'work' || wait > currentInterval) wake?.();
+  });
   let ticks = 0;
   while (!stopped) {
+    syncLive();
+    // With push wakeups opted in, the poll is only the safety net: it backs off further by default.
+    const maxIdle =
+      currentMaxIdle ??
+      (engine.pushWakeups ? PUSH_MAX_IDLE_INTERVAL_MS : DEFAULT_MAX_IDLE_INTERVAL_MS);
+    const backoff = maxIdle > currentInterval && engine.idleBackoffSupported;
     // Work that arrived during the wait (it ended the wait) counts as this tick's: one regular tick
     // follows before the loop backs off again.
     const arrived = activity;
     activity = false;
-    const tick = runTick(engine, options.schedules ? { schedules: options.schedules } : {});
+    const tick = runTick(engine, currentSchedules ? { schedules: currentSchedules } : {});
     const result = await Promise.race([tick, outOfBudget]);
     if (result === 'timeout') {
       // The tick outlived the whole shutdown budget: stop waiting for it (drain gets nothing left).
@@ -363,8 +383,19 @@ export async function runWorkerLoop(
     }
     if (stopped) break;
     const idle = touched === 0 && result.errors.length === 0 && !activity && !arrived;
-    wait = backoff && idle ? Math.min(wait * 2, maxIdle) : options.intervalMs;
-    if (wait > options.intervalMs) wait = await untilDue(engine, options, wait);
+    wait = backoff && idle ? Math.min(wait * 2, maxIdle) : currentInterval;
+    if (wait > currentInterval) {
+      wait = await untilDue(
+        engine,
+        {
+          ...options,
+          intervalMs: currentInterval,
+          ...(currentMaxIdle !== undefined ? { maxIdleIntervalMs: currentMaxIdle } : {}),
+          ...(currentSchedules !== undefined ? { schedules: currentSchedules } : {}),
+        },
+        wait,
+      );
+    }
     // Race the wait against the stop signal (and, while idle, a wake-up) so shutdown is prompt.
     const woken = new Promise<void>((resolve) => {
       wake = resolve;
