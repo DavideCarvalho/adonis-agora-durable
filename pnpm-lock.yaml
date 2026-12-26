@@ -232,8 +232,8 @@ importers:
         specifier: 1.2.0
         version: 1.2.0(ebe98805a9c5a6bfa8b42ea76505bc9f)
       '@adonis-agora/diagnostics':
-        specifier: 1.1.0
-        version: 1.1.0(b3bec34aebad3b0c0efb375bd694c9a3)
+        specifier: 1.1.1
+        version: 1.1.1(b3bec34aebad3b0c0efb375bd694c9a3)
       '@adonis-agora/durable-dashboard':
         specifier: workspace:*
         version: link:../dashboard
@@ -455,8 +455,8 @@ packages:
     resolution: {integrity: sha512-A3GVgfduvAdsb0Hxe1pt92dSJ16aRd1wfmRRW/8mmX5WhAV83UPF+8MIpHs5YalARCsVMkpSTl/52/KUKoHL6Q==}
     engines: {node: '>=24'}
 
-  '@adonis-agora/diagnostics@1.1.0':
-    resolution: {integrity: sha512-VGShsalue4YcrQ9QdUaOQuCyNXnOA41zpjUIWndNz4wUTnr56sge+1xtJHhf0lQHzFaANqfVyfX2xamnIZGPHQ==}
+  '@adonis-agora/diagnostics@1.1.1':
+    resolution: {integrity: sha512-TyZ+QBjJBafQhKgoPFjQ/K8iFPRgmkWYHErKBVQeiYbcT+i1U4hcBTuMZbD95alvTxJpcf3bioAU1Lei+5fFOg==}
     engines: {node: '>=24'}
     peerDependencies:
       '@adonis-agora/durable': '>=1.0.0 <2.0.0'
@@ -4434,7 +4434,7 @@ snapshots:
 
   '@adonis-agora/authkit-core@1.0.2': {}
 
-  '@adonis-agora/diagnostics@1.1.0(b3bec34aebad3b0c0efb375bd694c9a3)':
+  '@adonis-agora/diagnostics@1.1.1(b3bec34aebad3b0c0efb375bd694c9a3)':
     dependencies:
       '@adonisjs/core': 7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1)
     optionalDependencies:
