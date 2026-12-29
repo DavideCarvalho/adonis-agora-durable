@@ -214,7 +214,7 @@
     "@types/node": "26.6.12",
     "arktype": "2.2.10",
     "better-sqlite3": "13.2.0",
-    "bullmq": "6.9.1",
+    "bullmq": "6.9.2",
     "cron-parser": "5.12.0",
     "ioredis": "6.2.0",
     "jose": "6.3.1",
