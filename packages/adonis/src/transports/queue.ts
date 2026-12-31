@@ -113,7 +113,7 @@ const DEFAULT_STALLED_CHECK_INTERVAL_MS = 30_000;
  *  worker is merely slow (safe under the durable idempotency contract, see the reclaim doc block, but
  *  not free). A step routinely longer than this should raise it. */
 const DEFAULT_STALLED_THRESHOLD_MS = 1_800_000;
-/** The threshold on an adapter that renews claims (`adapter.renewJobs`, on both `@adonisjs/queue` 0.6
+/** The threshold on an adapter that renews claims (`adapter.renewJobs`, on `@adonisjs/queue` 0.6
  *  to 0.8). Every
  *  in-flight claim is renewed every half threshold (see {@link QueueTransport.#renewOpenClaims}), so a
  *  claim's age measures how long its worker has been SILENT, not how long the step has run: a dead
