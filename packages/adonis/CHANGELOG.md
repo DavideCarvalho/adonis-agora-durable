@@ -1,5 +1,11 @@
 # @adonis-agora/durable
 
+## 1.9.1
+
+### Patch Changes
+
+- [#770](https://github.com/DavideCarvalho/adonis-agora-durable/pull/770) [`19df579`](https://github.com/DavideCarvalho/adonis-agora-durable/commit/19df579c905fab53f83de1d42b45ba61c7d363bb) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Accept `@adonisjs/queue` 0.8 as a peer. Versions 0.6 and 0.7 still work.
+
 ## 1.9.0
 
 ### Minor Changes
