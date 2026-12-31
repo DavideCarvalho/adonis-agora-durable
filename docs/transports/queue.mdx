@@ -66,7 +66,7 @@ Both the engine and the `durable:work` worker resolve the adapter from the `conn
 
 ## Supported `@adonisjs/queue` versions
 
-The transport works with `@adonisjs/queue` **0.6** (`@boringnode/queue` 0.6) and **0.7** (`@boringnode/queue` 0.9). It drives the adapter directly — not the queue manager's `Worker` — and picks the right adapter contract from each claim: on 0.7 every claim carries a lease token, which is what completes, retries or fails it.
+The transport works with `@adonisjs/queue` **0.6** (`@boringnode/queue` 0.6), **0.7** (`@boringnode/queue` 0.9) and **0.8** (`@boringnode/queue` 0.10). It drives the adapter directly — not the queue manager's `Worker` — and picks the right adapter contract from each claim: on 0.7 every claim carries a lease token, which is what completes, retries or fails it.
 
 Upgrading an app from 0.6 to 0.7:
 

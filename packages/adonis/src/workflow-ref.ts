@@ -198,8 +198,7 @@ export type WorkflowClass<TInput = unknown, TOutput = unknown> = abstract new (
 
 /** A workflow reference: a registered name (cross-runtime) or a workflow class (typed, same-runtime). */
 export type WorkflowRef<TInput = unknown, TOutput = unknown> =
-  | string
-  | WorkflowClass<TInput, TOutput>;
+  string | WorkflowClass<TInput, TOutput>;
 
 /** The input type a workflow class's `run` accepts. */
 export type WorkflowInputOf<C> = C extends abstract new (

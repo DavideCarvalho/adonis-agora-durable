@@ -184,8 +184,7 @@ export type WorkflowBody = (ctx: WorkflowTurnCtx, input: unknown) => unknown | P
 
 /** How registered workflow bodies are looked up by name — a `Map` or a bare resolver function. */
 export type WorkflowBodyResolver =
-  | ReadonlyMap<string, WorkflowBody>
-  | ((name: string) => WorkflowBody | undefined);
+  ReadonlyMap<string, WorkflowBody> | ((name: string) => WorkflowBody | undefined);
 
 /** The worker-side workflow consumer a transport drives: given a {@link WorkflowTask} off
  *  `${P}-tasks-<token>`, produce the {@link WorkflowDecision} to publish on `${P}-decisions`. The

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the @adonis-agora/durable test suite against another @adonisjs/queue release than the pinned
-# dev dependency — the peer range accepts more than one minor (0.6 and 0.7), and the queue transport
+# dev dependency — the peer range accepts more than one minor (0.6 to 0.8), and the queue transport
 # drives the adapter contract directly, which changed between them.
 #
 #   scripts/test-queue-compat.sh 0.6.2                 # whole durable suite on @adonisjs/queue 0.6.2

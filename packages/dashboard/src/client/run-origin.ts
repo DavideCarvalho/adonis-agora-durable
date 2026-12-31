@@ -17,9 +17,7 @@ import type { WorkflowRun } from './durable-client.js';
  *    already holds, instead of being pushed down to the store.
  */
 export type OriginFilter =
-  | { kind: 'all' }
-  | { kind: 'unknown' }
-  | { kind: 'origin'; origin: string };
+  { kind: 'all' } | { kind: 'unknown' } | { kind: 'origin'; origin: string };
 
 /** The default facet: every origin, including runs that carry none. */
 export const ALL_ORIGINS: OriginFilter = { kind: 'all' };

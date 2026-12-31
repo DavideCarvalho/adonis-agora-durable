@@ -106,8 +106,8 @@ jobs:
 
       - run: pnpm test
 
-  # The `@adonisjs/queue` peer range spans 0.6 and 0.7, whose adapter contracts differ (0.7 finalizes
-  # claims by lease token). The suite above runs on the pinned dev version (0.7); this reruns the
+  # The `@adonisjs/queue` peer range spans 0.6 to 0.8, and the 0.6 and 0.7+ adapter contracts differ (0.7 finalizes
+  # claims by lease token). The suite above runs on the pinned dev version (0.8); this reruns the
   # durable package on 0.6 against the same real Redis and Postgres (the queue transport's Knex
   # adapter included), so both ends of the range stay green.
   test-queue-compat:

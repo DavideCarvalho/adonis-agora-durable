@@ -2,13 +2,7 @@ import { createRule } from './create-rule.js';
 import { isInWorkflowBody, receiverName } from './workflow-body.js';
 
 type MessageId =
-  | 'useNow'
-  | 'useRandom'
-  | 'useUuid'
-  | 'useUuidImport'
-  | 'useNowDate'
-  | 'useNowDateCall'
-  | 'useEnv';
+  'useNow' | 'useRandom' | 'useUuid' | 'useUuidImport' | 'useNowDate' | 'useNowDateCall' | 'useEnv';
 
 /** The globals whose members are non-deterministic — for cheap `const d = Date` alias tracking. */
 const BANNED_GLOBALS = new Set(['Date', 'Math', 'crypto', 'performance']);

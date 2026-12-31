@@ -2187,8 +2187,7 @@ export interface RunReply {
  *  (run not found, cross-tenant, unknown workflow). Transport/timeout failures are gateway-level, never
  *  a `RunReply`. */
 export type RunReplyResult =
-  | { ok: true; data: unknown }
-  | { ok: false; error: { message: string; code?: string } };
+  { ok: true; data: unknown } | { ok: false; error: { message: string; code?: string } };
 
 /**
  * A lifecycle {@link EngineEvent} re-published to a single tenant's channel
@@ -3177,8 +3176,7 @@ export type UpdateValidator<TArg = unknown> =
 
 /** Outcome of `engine.update`: rejected by the validator, or accepted and delivered. */
 export type UpdateResult =
-  | { accepted: false; reason: string }
-  | { accepted: true; run: RunResult | null };
+  { accepted: false; reason: string } | { accepted: true; run: RunResult | null };
 
 export type EngineEventType =
   | 'run.started'

@@ -463,8 +463,7 @@ export interface DbTransportConfig {
  */
 /** A `config/queue.ts` `adapters` entry: a raw adapter factory or an AdonisJS config provider. */
 type QueueAdapterEntry =
-  | AdapterFactory
-  | { resolver: (app: unknown) => AdapterFactory | Promise<AdapterFactory> };
+  AdapterFactory | { resolver: (app: unknown) => AdapterFactory | Promise<AdapterFactory> };
 
 /**
  * Resolve a raw `@adonisjs/queue` adapter factory from `config/queue.ts` by connection name —

@@ -44,11 +44,7 @@ import { UNSUPPORTED_RUN_REQUEST } from './run-request-responder.js';
  * plane assignable without losing autocomplete on the known ones.
  */
 export type RunGatewayErrorCode =
-  | 'unauthorized'
-  | 'cross-tenant'
-  | 'bad-request'
-  | typeof UNSUPPORTED_RUN_REQUEST
-  | (string & {});
+  'unauthorized' | 'cross-tenant' | 'bad-request' | typeof UNSUPPORTED_RUN_REQUEST | (string & {});
 
 /**
  * A tenant's run-gateway call the control plane refused, with the responder's `code` when it sent
