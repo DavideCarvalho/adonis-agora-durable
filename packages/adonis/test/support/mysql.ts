@@ -36,6 +36,9 @@ export function makeMysqlDb(
             port: parsed.port ? Number(parsed.port) : 3306,
             user: decodeURIComponent(parsed.username),
             password: decodeURIComponent(parsed.password),
+            // mysql2 >= 3.26 asks for `allowPublicKeyRetrieval` to log in without TLS; the server is a local
+            // throwaway one.
+            allowPublicKeyRetrieval: true,
             ...(database ? { database } : {}),
           },
           pool: { min: 0, max: poolMax },

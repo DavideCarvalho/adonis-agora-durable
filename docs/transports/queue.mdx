@@ -66,7 +66,7 @@ Both the engine and the `durable:work` worker resolve the adapter from the `conn
 
 ## Supported `@adonisjs/queue` versions
 
-The transport works with `@adonisjs/queue` **0.6** (`@boringnode/queue` 0.6) and **0.7** (`@boringnode/queue` 0.9). It drives the adapter directly — not the queue manager's `Worker` — and picks the right adapter contract from each claim: on 0.7 every claim carries a lease token, which is what completes, retries or fails it.
+The transport works with `@adonisjs/queue` **0.6** (`@boringnode/queue` 0.6), **0.7** (`@boringnode/queue` 0.9) and **0.8** (`@boringnode/queue` 0.10). It drives the adapter directly — not the queue manager's `Worker` — and picks the right adapter contract from each claim: on 0.7 and later every claim carries a lease token, which is what completes, retries or fails it.
 
 Upgrading an app from 0.6 to 0.7:
 
@@ -168,7 +168,7 @@ From those keys and the queue, the transport implements `groupHealth`, so `engin
 
 A worker that throws is easy: the job is redelivered a poll interval later. A worker that *vanishes* — killed mid-step, its pod evicted — throws nothing and leaves a claim that nobody will ever complete. The reclaim sweep is the net for that case: every `stalledCheckIntervalMs`, claims older than `stalledThresholdMs` are re-delivered.
 
-While a step runs, the transport **renews its claim** every half `stalledThresholdMs` through the adapter's `renewJobs` — the same heartbeat `@adonisjs/queue`'s own worker runs, on both 0.6 and 0.7. A claim's age therefore measures how long its worker has been **silent**, not how long the step has run:
+While a step runs, the transport **renews its claim** every half `stalledThresholdMs` through the adapter's `renewJobs` — the same heartbeat `@adonisjs/queue`'s own worker runs, on 0.6 through 0.8. A claim's age therefore measures how long its worker has been **silent**, not how long the step has run:
 
 - a dead worker's job is re-delivered within about `stalledThresholdMs` (default **2 minutes**) plus one sweep interval;
 - a healthy step is never re-delivered, however long it runs — a 3-hour import keeps its claim.
@@ -196,7 +196,7 @@ Set `stalledCheckIntervalMs: 0` to switch the sweep off — reasonable when an a
 
 A job reclaimed more than `maxStalledCount` times is one whose workers keep vanishing while they hold it, so the sweep fails it instead of re-delivering it again. For a step task, the transport then publishes a failed result for that step (`remote step worker failed: stalled more than N times`, marked retryable) on the results queue, the same bridge the BullMQ transport runs for a task job that fails terminally. The engine treats it like any failed attempt: it re-dispatches while the step has `retries` left, then fails the step into the workflow (a `try/catch` around the step sees a `RemoteStepError`; uncaught, the run fails). Without this, the run would wait on that step forever.
 
-This needs `@adonisjs/queue` **0.7**: there the adapter hands a job that stalled too often back to the transport to fail. On **0.6** the adapter deletes such a job inside its own sweep and returns only a count, so the transport never sees it and no result is published. On 0.6, set the step's `timeoutMs` or the engine's `remoteRedispatchMs` (see [lost remote dispatch](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery)) so such a step does not wait forever. Stalled result, heartbeat and control jobs are failed without publishing anything.
+This needs `@adonisjs/queue` **0.7** or later: there the adapter hands a job that stalled too often back to the transport to fail. On **0.6** the adapter deletes such a job inside its own sweep and returns only a count, so the transport never sees it and no result is published. On 0.6, set the step's `timeoutMs` or the engine's `remoteRedispatchMs` (see [lost remote dispatch](/docs/durable/reliability/failure-modes#lost-remote-dispatch-the-lost-step-recovery)) so such a step does not wait forever. Stalled result, heartbeat and control jobs are failed without publishing anything.
 
 ### `consumers` — why a `node ace` script does not drain the queue
 

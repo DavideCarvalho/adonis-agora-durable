@@ -27,9 +27,7 @@ export interface AdaptiveConcurrencyOptions {
  * with overrides. `undefined` keeps the historical default of 1 (fixed).
  */
 export type ConcurrencyOption =
-  | number
-  | 'adaptive'
-  | ({ mode: 'adaptive' } & AdaptiveConcurrencyOptions);
+  number | 'adaptive' | ({ mode: 'adaptive' } & AdaptiveConcurrencyOptions);
 
 /** The fully-resolved adaptive tunables (every default applied), carried on a resolved config. */
 export interface AdaptiveConfig {
