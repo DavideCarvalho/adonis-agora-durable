@@ -322,11 +322,11 @@ importers:
         specifier: 1.10.0
         version: 1.10.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@fontsource/jetbrains-mono':
-        specifier: 6.0.1
-        version: 6.0.1
+        specifier: 6.0.2
+        version: 6.0.2
       '@fontsource/sora':
-        specifier: 6.0.1
-        version: 6.0.1
+        specifier: 6.0.2
+        version: 6.0.2
       '@tailwindcss/postcss':
         specifier: 4.3.5
         version: 4.3.5
@@ -1156,11 +1156,11 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
-  '@fontsource/jetbrains-mono@6.0.1':
-    resolution: {integrity: sha512-MDLianKJH5ftjBiobI6ZkzSiAbdjudgtSSw2EcNQcktx0mAYdhfcVa1fQIE91Fd0Ii9BU7kYCO1LlPbAZr6PKQ==}
+  '@fontsource/jetbrains-mono@6.0.2':
+    resolution: {integrity: sha512-aXZcShfPkEzCVVQ5qytl3U+IpYH70vXWp7Cw9BNW3fjpUG+6euNo+kmub1sE/wBV6iNXe07/1HbqFSXIzJYu2Q==}
 
-  '@fontsource/sora@6.0.1':
-    resolution: {integrity: sha512-z4dZ36YrTgEdhdlJrPLMvYg1EUzzZurhF7hlyTt7YQv6eDXq8nyBCQs5GqHx1Bk91ybKNrnyazs3jDII9MpunQ==}
+  '@fontsource/sora@6.0.2':
+    resolution: {integrity: sha512-CCDdcIzsoKfheRBoC9WV3Wf7KUcPbZDB2OCRanG7Q2Pz9bCISiNM9L5G93ttHy+VULkiLb0VZFPCAwBXpqGtMA==}
 
   '@humanfs/core@0.19.2':
     resolution: {integrity: sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA==}
@@ -5171,9 +5171,9 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
-  '@fontsource/jetbrains-mono@6.0.1': {}
+  '@fontsource/jetbrains-mono@6.0.2': {}
 
-  '@fontsource/sora@6.0.1': {}
+  '@fontsource/sora@6.0.2': {}
 
   '@humanfs/core@0.19.2':
     dependencies:
